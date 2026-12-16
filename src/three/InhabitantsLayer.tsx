@@ -1,10 +1,10 @@
-import { useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useFrame, useThree } from '@react-three/fiber'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { useCityStore } from '../store/useCityStore'
 import type { CityModel, Person, PersonRole } from '../data/types'
-import { crossFeed } from './signalTiming'
+import { crossFeed, pedWalk, vehFeed } from './signalTiming'
 
 // ---------------------------------------------------------------------------
 // InhabitantsLayer — populated streets from the first frame.
@@ -160,6 +160,26 @@ interface Runtime {
   x: number; z: number; rot: number
   dist: number
   towardB: boolean
+  /** crossing pedestrian held at the kerb or pausing for traffic */
+  held: boolean
+}
+
+/**
+ * True when a moving vehicle is within 11 m and heading for this point.
+ * Stopped / yielding traffic never blocks (speed gate) — so a car braking
+ * for the pedestrian cannot deadlock against them.
+ */
+function vehThreat(x: number, z: number, t: number): boolean {
+  if (t - vehFeed.t > 0.5) return false
+  for (let k = 0; k < vehFeed.n; k++) {
+    const ddx = x - vehFeed.x[k]
+    const ddz = z - vehFeed.z[k]
+    const d2 = ddx * ddx + ddz * ddz
+    if (d2 > 121) continue
+    if (vehFeed.v[k] < 1.2) continue
+    if (ddx * vehFeed.dx[k] + ddz * vehFeed.dz[k] > 0) return true
+  }
+  return false
 }
 
 const _q = new THREE.Quaternion()
@@ -194,7 +214,10 @@ function posePerson(rt: Runtime, t: number, out: Record<PartName, THREE.Matrix4[
 
   const ph = (rt.dist / 1.4) * Math.PI * 2 + rt.seed
 
-  switch (rt.mode) {
+  // a crossing pedestrian waiting at the kerb (or paused for traffic) stands
+  // in the idle pose instead of marching in place
+  const poseMode: string = rt.mode === 'cross' && rt.held ? 'idle' : rt.mode
+  switch (poseMode) {
     case 'walk':
     case 'cross':
     case 'enter': {
@@ -396,6 +419,7 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
       rot: p.rot,
       dist: (i % 7) * 0.4,
       towardB: true,
+      held: false,
     }))
 
     // accessory slot maps
@@ -417,8 +441,28 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
     rt.forEach((r, i) => {
       if (r.mode === 'cross') crossIdx.push(i)
     })
+    // per-crossing signal metadata: nearest junction + which road is crossed
+    const crossJ = new Int32Array(rt.length).fill(-1)
+    const crossNs = new Uint8Array(rt.length)
+    rt.forEach((r, i) => {
+      if (r.mode !== 'cross') return
+      const mx = (r.ax + r.bx) / 2
+      const mz = (r.az + r.bz) / 2
+      let bi = -1
+      let bd = Infinity
+      model.intersections.forEach((it, k) => {
+        const d = Math.hypot(mx - it.x, mz - it.z)
+        if (d < bd) {
+          bd = d
+          bi = k
+        }
+      })
+      crossJ[i] = bi
+      // walking across x spans an N-S road; walking across z spans an E-W road
+      crossNs[i] = Math.abs(r.bx - r.ax) > 0.5 ? 1 : 0
+    })
 
-    return { meshes, rt, bagSlot, hatSlot, capSlot, n, crossIdx }
+    return { meshes, rt, bagSlot, hatSlot, capSlot, n, crossIdx, crossJ, crossNs }
   }, [model])
 
   // pose scratch
@@ -433,6 +477,20 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
   const rootScratch = useMemo(() => new THREE.Matrix4(), [])
   const hidden = useMemo(() => new THREE.Matrix4().makeTranslation(0, -500, 0), [])
   const frameRef = useRef(0)
+
+  // automation surface: crossing-pedestrian state for acceptance scripts
+  useEffect(() => {
+    const w = window as unknown as { __mc?: Record<string, unknown> }
+    w.__mc = w.__mc || {}
+    w.__mc.crossState = () =>
+      built.crossIdx.map((pi) => {
+        const rt = built.rt[pi]
+        return { x: rt.x, z: rt.z, held: rt.held, ax: rt.ax, az: rt.az, bx: rt.bx, bz: rt.bz, j: built.crossJ[pi], ns: built.crossNs[pi] }
+      })
+    return () => {
+      if (w.__mc) delete w.__mc.crossState
+    }
+  }, [built])
 
   useFrame((_, rawDt) => {
     if (!show) return
@@ -451,15 +509,47 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
         const dx = tx - rt.x
         const dz = tz - rt.z
         const d = Math.hypot(dx, dz)
-        if (d < 0.35) {
-          rt.towardB = !rt.towardB
-        } else {
-          const step = rt.speed * dt
-          const move = Math.min(step, d)
-          rt.x += (dx / d) * move
-          rt.z += (dz / d) * move
-          rt.dist += move
-          rt.rot = Math.atan2(-dz, dx)
+        let held = false
+        if (rt.mode === 'cross') {
+          const j = built.crossJ[i]
+          const mayGo =
+            j >= 0 &&
+            pedWalk(j, built.crossNs[i] === 1, t) &&
+            !vehThreat(rt.x, rt.z, t)
+          const distA = Math.hypot(rt.x - rt.ax, rt.z - rt.az)
+          const distB = Math.hypot(rt.x - rt.bx, rt.z - rt.bz)
+          const atEnd = distA < 0.5 || distB < 0.5
+          if (d < 0.35) {
+            // arrived at a kerb: only turn around when the walk phase is on
+            if (!mayGo) {
+              held = true
+            } else {
+              rt.towardB = !rt.towardB
+            }
+          } else if (atEnd && !mayGo) {
+            held = true // waiting at the kerb for the signal
+          } else if (!atEnd && vehThreat(rt.x, rt.z, t)) {
+            held = true // on the crossing with a vehicle closing — pause
+          }
+          if (held) {
+            // stand facing the crossing they are about to use
+            const fx = (rt.towardB ? rt.ax : rt.bx) - rt.x
+            const fz = (rt.towardB ? rt.az : rt.bz) - rt.z
+            if (fx !== 0 || fz !== 0) rt.rot = Math.atan2(-fz, fx)
+          }
+        }
+        rt.held = held
+        if (!held) {
+          if (d < 0.35) {
+            rt.towardB = !rt.towardB
+          } else {
+            const step = rt.speed * dt
+            const move = Math.min(step, d)
+            rt.x += (dx / d) * move
+            rt.z += (dz / d) * move
+            rt.dist += move
+            rt.rot = Math.atan2(-dz, dx)
+          }
         }
       }
 

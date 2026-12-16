@@ -1,6 +1,6 @@
 import { useCityStore, type TimeOfDay } from '../store/useCityStore'
 import { Icon, type IconName } from './Icon'
-import { focusOverview, focusDistrict, streetGoalAt } from './focus'
+import { focusOverview, focusDistrict, streetGoalForCurrent } from './focus'
 import { DISTRICTS, districtFocus } from '../data/districts'
 import { OVERVIEW_POS, OVERVIEW_TARGET } from '../store/useCityStore'
 
@@ -51,9 +51,8 @@ export function BottomDock() {
   }
 
   const goStreet = () => {
-    // snap to the nearest real street around the current focus point
-    const t = s.cameraGoal?.target ?? OVERVIEW_TARGET
-    const g = streetGoalAt(t[0], t[2])
+    // enter street level at the current selection (building → district → centre)
+    const g = streetGoalForCurrent()
     s.setCameraMode('street')
     s.requestFocus(g.pos, g.target, 'street')
   }

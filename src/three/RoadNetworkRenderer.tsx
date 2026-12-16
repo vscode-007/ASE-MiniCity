@@ -184,33 +184,77 @@ function buildRoads(model: CityModel): RoadGeometry {
     }
   }
 
-  // ---- parking bay ticks ---------------------------------------------------
+  // ---- parking bays: visible individual markings --------------------------
   for (const st of model.parkingStalls) {
-    if (st.rot === 0) mark.planeXZ(st.x, st.z, 0.26, 5.4, 0.19, C.marking)
-    else mark.planeXZ(st.x, st.z, 5.4, 0.26, 0.19, C.marking)
+    const hl = st.len / 2
+    const hw = st.width / 2
+    if (st.rot === 0) {
+      mark.planeXZ(st.x, st.z - hw, st.len, 0.22, 0.19, C.marking)
+      mark.planeXZ(st.x, st.z + hw, st.len, 0.22, 0.19, C.marking)
+      mark.planeXZ(st.x - hl, st.z, 0.22, st.width, 0.19, C.marking)
+      mark.planeXZ(st.x + hl, st.z, 0.22, st.width, 0.19, C.marking)
+    } else {
+      mark.planeXZ(st.x - hw, st.z, 0.22, st.len, 0.19, C.marking)
+      mark.planeXZ(st.x + hw, st.z, 0.22, st.len, 0.19, C.marking)
+      mark.planeXZ(st.x, st.z - hl, st.width, 0.22, 0.19, C.marking)
+      mark.planeXZ(st.x, st.z + hl, st.width, 0.22, 0.19, C.marking)
+    }
   }
 
-  // ---- crosswalks at major intersections -----------------------------------
-  const majorsZ = model.streets.filter((s) => s.axis === 'x')
-  const majorsX = model.streets.filter((s) => s.axis === 'z')
-  for (const ns of majorsX) {
-    for (const ew of majorsZ) {
-      const mx = ns.coord
-      const mz = ew.coord
-      if (waterDistance(mx, mz) < 30) continue
-      if (Math.hypot(mx - model.roundabout.x, mz - model.roundabout.z) < 70) continue
-      // crossing the E-W road (zebra bars north & south of the junction)
-      for (const dir of [-1, 1]) {
-        const bx = mx + dir * 22
-        for (let k = 0; k < 5; k++) {
-          mark.planeXZ(bx + k * 2.4 * dir, mz, 1.3, 26, 0.2, C.marking)
-        }
+  // ---- crosswalks drawn from the structured Crossing data ------------------
+  for (const c of model.crossings) {
+    if (c.axis === 'x') {
+      // crossing the E-W road: bars span the carriageway, stacked along x
+      for (let x = c.x0 + 0.65; x < c.x1; x += 2.4) {
+        mark.planeXZ(x, (c.z0 + c.z1) / 2, 1.3, c.z1 - c.z0, 0.2, C.marking)
       }
-      // crossing the N-S road (zebra bars east & west)
-      for (const dir of [-1, 1]) {
-        const bz = mz + dir * 22
-        for (let k = 0; k < 5; k++) {
-          mark.planeXZ(mx, bz + k * 2.4 * dir, 26, 1.3, 0.2, C.marking)
+    } else {
+      // crossing the N-S road: bars span the carriageway, stacked along z
+      for (let z = c.z0 + 0.65; z < c.z1; z += 2.4) {
+        mark.planeXZ((c.x0 + c.x1) / 2, z, c.x1 - c.x0, 1.3, 0.2, C.marking)
+      }
+    }
+  }
+
+  // ---- intersection control zones: waiting pads + curb ramps --------------
+  for (const it of model.intersections) {
+    for (const sx of [-1, 1] as const) {
+      for (const sz of [-1, 1] as const) {
+        // pedestrian waiting area on each corner
+        const px = it.x + sx * 18.5
+        const pz = it.z + sz * 18.5
+        mark.planeXZ(px, pz - 1.5, 3, 0.2, 0.32, C.marking)
+        mark.planeXZ(px, pz + 1.5, 3, 0.2, 0.32, C.marking)
+        mark.planeXZ(px - 1.5, pz, 0.2, 3, 0.32, C.marking)
+        mark.planeXZ(px + 1.5, pz, 0.2, 3, 0.32, C.marking)
+      }
+    }
+    // curb ramps where each crossing meets the kerb
+    for (const c of model.crossings) {
+      if (c.intersection !== it.signalIdx) continue
+      const cx = (c.x0 + c.x1) / 2
+      const cz = (c.z0 + c.z1) / 2
+      if (c.axis === 'x') {
+        for (const side of [-1, 1] as const) {
+          const zK = it.z + side * 16
+          const zWalk = zK + side * 1.6
+          const zRoad = zK - side * 0.6
+          if (side > 0) {
+            mark.quad(cx - 1.3, 0.31, zWalk, cx + 1.3, 0.31, zWalk, cx + 1.3, 0.16, zRoad, cx - 1.3, 0.16, zRoad, 0, 0.998, -0.064 * side, 2.6, 1.8, C.sidewalk)
+          } else {
+            mark.quad(cx + 1.3, 0.31, zWalk, cx - 1.3, 0.31, zWalk, cx - 1.3, 0.16, zRoad, cx + 1.3, 0.16, zRoad, 0, 0.998, -0.064 * side, 2.6, 1.8, C.sidewalk)
+          }
+        }
+      } else {
+        for (const side of [-1, 1] as const) {
+          const xK = it.x + side * 16
+          const xWalk = xK + side * 1.6
+          const xRoad = xK - side * 0.6
+          if (side > 0) {
+            mark.quad(xWalk, 0.31, cz + 1.3, xWalk, 0.31, cz - 1.3, xRoad, 0.16, cz - 1.3, xRoad, 0.16, cz + 1.3, -0.068 * side, 0.998, 0, 2.6, 1.8, C.sidewalk)
+          } else {
+            mark.quad(xWalk, 0.31, cz - 1.3, xWalk, 0.31, cz + 1.3, xRoad, 0.16, cz + 1.3, xRoad, 0.16, cz - 1.3, -0.068 * side, 0.998, 0, 2.6, 1.8, C.sidewalk)
+          }
         }
       }
     }

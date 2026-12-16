@@ -12,10 +12,14 @@ import type {
   Building,
   BuildingCategory,
   CityModel,
+  Crossing,
   District,
   DistrictId,
+  Intersection,
+  IntersectionArm,
   Landmark,
   Park,
+  ParkingSpace,
   Person,
   Polyline,
   Rect,
@@ -211,7 +215,22 @@ export function buildCityModel(): CityModel {
     const x = axis === 'x' ? (a + b) / 2 : coord
     const z = axis === 'x' ? coord : (a + b) / 2
     roads.push({ x, z, w, d, y: 0.15, kind: major ? 'avenue' : 'street', axis })
-    roadLines.push({ axis, coord, from: a, to: b, lanes: major ? 3 : 2, major })
+    roadLines.push({
+      axis,
+      coord,
+      from: a,
+      to: b,
+      lanes: major ? 3 : 2,
+      major,
+      id: `rd-${roadLines.length}`,
+      category: major ? 'avenue' : 'street',
+      width: half * 2,
+      speedLimit: major ? 60 : 40,
+      oneWay: false,
+      signalRefs: [],
+      parkingSide: 0,
+      crossings: [],
+    })
     // sidewalks
     const sw = 4
     if (axis === 'x') {
@@ -698,6 +717,7 @@ export function buildCityModel(): CityModel {
   // ---- street infrastructure data ------------------------------------------
   const yawDXZ = (dx: number, dz: number) => Math.atan2(-dz, dx)
   const intersections: { x: number; z: number }[] = []
+  const ixLines: number[][] = [] // parallel to intersections: [lineA, lineB] indices
   const junctions = new Map<number, number[]>() // roadLine index -> along coords
   for (let i = 0; i < roadLines.length; i++) {
     for (let j = i + 1; j < roadLines.length; j++) {
@@ -714,10 +734,74 @@ export function buildCityModel(): CityModel {
       intersections.push({ x: ns.coord, z: ew.coord })
       const liEw = roadLines.indexOf(ew)
       const liNs = roadLines.indexOf(ns)
+      ixLines.push([liEw, liNs])
       if (!junctions.has(liEw)) junctions.set(liEw, [])
       if (!junctions.has(liNs)) junctions.set(liNs, [])
       junctions.get(liEw)!.push(ns.coord)
       junctions.get(liNs)!.push(ew.coord)
+    }
+  }
+
+  // three-way junctions: a major run terminating on another major road
+  for (let i = 0; i < roadLines.length; i++) {
+    const L = roadLines[i]
+    if (!L.major) continue
+    for (let j = 0; j < roadLines.length; j++) {
+      if (i === j) continue
+      const M = roadLines[j]
+      if (!M.major || M.axis === L.axis) continue
+      for (const e of [L.from, L.to]) {
+        // endpoint of L must land inside M's carriageway
+        const near = L.axis === 'z' ? Math.abs(e - M.coord) : Math.abs(e - M.coord)
+        if (near > 18) continue
+        const cx = L.axis === 'z' ? L.coord : M.coord
+        const cz = L.axis === 'z' ? M.coord : L.coord
+        if (M.from > (L.axis === 'z' ? cx : cz) || M.to < (L.axis === 'z' ? cx : cz)) continue
+        if (L.from > (L.axis === 'z' ? cz : cx) || L.to < (L.axis === 'z' ? cz : cx)) continue
+        if (intersections.some((it) => Math.abs(it.x - cx) < 1 && Math.abs(it.z - cz) < 1)) continue
+        if (waterDistance(cx, cz) < 42) continue
+        if (Math.hypot(cx - roundabout.x, cz - roundabout.z) < 78) continue
+        intersections.push({ x: cx, z: cz })
+        ixLines.push(L.axis === 'z' ? [i, j] : [j, i])
+        if (!junctions.has(i)) junctions.set(i, [])
+        if (!junctions.has(j)) junctions.set(j, [])
+        junctions.get(i)!.push(L.axis === 'z' ? cz : cx)
+        junctions.get(j)!.push(L.axis === 'z' ? cx : cz)
+        break
+      }
+    }
+  }
+
+  // junction mouth exclusion zones for parking bays (all road crossings on
+  // major roads — signalised junctions get the larger clearance)
+  const junctionZones = new Map<number, { t: number; major: boolean }[]>()
+  const addZone = (li: number, t: number, major: boolean) => {
+    const arr = junctionZones.get(li) ?? []
+    const ex = arr.find((z) => Math.abs(z.t - t) < 1)
+    if (ex) {
+      ex.major = ex.major || major
+      return
+    }
+    arr.push({ t, major })
+    junctionZones.set(li, arr)
+  }
+  for (let i = 0; i < roadLines.length; i++) {
+    for (let j = i + 1; j < roadLines.length; j++) {
+      const A = roadLines[i]
+      const B = roadLines[j]
+      if (A.axis === B.axis) continue
+      const both = A.major && B.major
+      if (A.axis === 'x') {
+        if (B.coord < A.from || B.coord > A.to) continue
+        if (A.coord < B.from || A.coord > B.to) continue
+        addZone(i, B.coord, both)
+        addZone(j, A.coord, both)
+      } else {
+        if (A.coord < B.from || A.coord > B.to) continue
+        if (B.coord < A.from || B.coord > A.to) continue
+        addZone(i, B.coord, both)
+        addZone(j, A.coord, both)
+      }
     }
   }
 
@@ -767,20 +851,58 @@ export function buildCityModel(): CityModel {
     signs.push({ x: it.x + 19.5, z: it.z - 21, rot: yawDXZ(0, 1), kind: 'street' })
   })
 
-  const parkingStalls: { x: number; z: number; rot: number }[] = []
+  // ---- parking bays --------------------------------------------------------
+  // Parallel bays on ordinary avenues, clipped well clear of every junction
+  // mouth, crossing, bus stop and building. Configurable clearances.
+  const PARKING = {
+    bayLen: 5.6,
+    bayWidth: 2.4,
+    step: 6.2,
+    offset: 14.2, // lateral centre of the bay strip (inside the 16 m kerb)
+    /** min clearance from a signalised junction boundary (zebra 34 + margin) */
+    junctionClearance: 44,
+    /** min clearance from an uncontrolled minor-street mouth (turning zone) */
+    minorJunctionClearance: 24,
+    buildingMargin: 1.6,
+    busStopClearance: 12,
+  }
+  const parkingStalls: ParkingSpace[] = []
   roadLines.forEach((l, li) => {
     if (!l.major) return
-    const js = junctions.get(li) ?? []
-    const side = li % 2 === 0 ? 1 : -1
-    const off = 13.9 * side
-    for (let t = l.from + 26; t < l.to - 26; t += 6.2) {
-      if (js.some((j) => Math.abs(t - j) < 36)) continue
+    const zones = junctionZones.get(li) ?? []
+    const side = (li % 2 === 0 ? 1 : -1) as 1 | -1
+    l.parkingSide = side
+    const off = PARKING.offset * side
+    let bayNo = 0
+    for (let t = l.from + 30; t < l.to - 30; t += PARKING.step) {
+      const blocked = zones.some(
+        (zn) => Math.abs(t - zn.t) < (zn.major ? PARKING.junctionClearance : PARKING.minorJunctionClearance),
+      )
+      if (blocked) continue
       const x = l.axis === 'x' ? t : l.coord + off
       const z = l.axis === 'x' ? l.coord + off : t
       if (waterDistance(x, z) < 15) continue
       if (isExcluded(x, z)) continue
+      // never inside a building footprint (validated at build time)
+      if (
+        buildings.some(
+          (b) => Math.abs(x - b.x) < b.w / 2 + PARKING.buildingMargin && Math.abs(z - b.z) < b.d / 2 + PARKING.buildingMargin,
+        )
+      )
+        continue
+      if (busStops.some((bs) => Math.hypot(bs.x - x, bs.z - z) < PARKING.busStopClearance)) continue
       const rot = l.axis === 'x' ? 0 : Math.PI / 2
-      parkingStalls.push({ x, z, rot })
+      parkingStalls.push({
+        id: `pk-${li}-${bayNo++}`,
+        x,
+        z,
+        rot,
+        len: PARKING.bayLen,
+        width: PARKING.bayWidth,
+        type: 'parallel',
+        road: li,
+        occupied: false,
+      })
     }
   })
 
@@ -812,10 +934,16 @@ export function buildCityModel(): CityModel {
 
   const placeVehiclesOnLine = (l: RoadLine, lineIdx: number) => {
     const half = l.major ? 16 : 7
+    // keep travel lanes clear of the parking strip on avenues (bays at ±14.2)
+    const laneMax = l.major ? half - 4.6 : half - 2
+    // never spawn inside an uncontrolled crossing: minor roads keep clear of
+    // every mouth (signal junctions are fine — in-box cars simply clear)
+    const zones = junctionZones.get(lineIdx) ?? []
     const dir = rng.chance(0.5) ? 1 : -1
     for (let t = l.from + 10; t < l.to - 10; t += rng.float(38, 95)) {
+      if (!l.major && zones.some((zn) => Math.abs(t - zn.t) < (zn.major ? 16 : 10))) continue
       if (rng.chance(0.3)) continue
-      const lane = rng.float(3.5, half - 3)
+      const lane = rng.float(3.5, laneMax)
       const x = l.axis === 'x' ? t : l.coord + lane * dir
       const z = l.axis === 'x' ? l.coord + lane * dir : t
       if (waterDistance(x, z) < 12) continue
@@ -832,7 +960,7 @@ export function buildCityModel(): CityModel {
       vehicles.push(v)
       // oncoming lane
       if (rng.chance(0.6)) {
-        const lane2 = rng.float(3.5, half - 3)
+        const lane2 = rng.float(3.5, laneMax)
         const x2 = l.axis === 'x' ? t + rng.float(-8, 8) : l.coord - lane2 * dir
         const z2 = l.axis === 'x' ? l.coord - lane2 * dir : t + rng.float(-8, 8)
         if (waterDistance(x2, z2) > 12) {
@@ -847,10 +975,11 @@ export function buildCityModel(): CityModel {
   }
   roadLines.forEach((l, i) => placeVehiclesOnLine(l, i))
 
-  // parked cars populate generated parking stalls
+  // parked cars populate generated parking stalls (one vehicle per bay)
   for (const st of parkingStalls) {
     if (!rng.chance(0.42)) continue
     const kind: Vehicle['kind'] = rng.chance(0.86) ? 'car' : rng.chance(0.5) ? 'taxi' : 'motorcycle'
+    st.occupied = true
     vehicles.push({ x: st.x, z: st.z, rot: st.rot, kind, color: rng.pick(COLORS_BY_KIND[kind]), parked: true, y: 0 })
   }
 
@@ -964,8 +1093,8 @@ export function buildCityModel(): CityModel {
         if (!rng.chance(0.75)) continue
         const bx = it.x + dir * 22 + rng.float(-3, 3)
         const p: Person = {
-          x: bx, z: it.z - 15, rot: -Math.PI / 2, mode: 'cross', role: roleFor(districtAt(bx, it.z)?.id),
-          seed: rng.float(0, 6.28), ax: bx, az: it.z - 15, bx: bx, bz: it.z + 15, speed: rng.float(1.2, 1.6),
+          x: bx, z: it.z - 18.5, rot: -Math.PI / 2, mode: 'cross', role: roleFor(districtAt(bx, it.z)?.id),
+          seed: rng.float(0, 6.28), ax: bx, az: it.z - 18.5, bx: bx, bz: it.z + 18.5, speed: rng.float(1.3, 1.7),
         }
         people.push(p)
       }
@@ -1212,6 +1341,88 @@ export function buildCityModel(): CityModel {
     },
   ]
 
+  // ---- intersection control zones: arms, stop lines, crossings ------------
+  const crossings: Crossing[] = []
+  const signalIntersections: Intersection[] = intersections.map((it, i) => {
+    const roads = ixLines[i] ?? []
+    const arms: IntersectionArm[] = []
+    const crossIds: string[] = []
+    for (const [tx, tz] of [[-1, 0], [1, 0], [0, -1], [0, 1]] as const) {
+      // an approach arm exists only where a road physically reaches the box
+      const rAxis = tx !== 0 ? 'x' : 'z'
+      const rCoord = tx !== 0 ? it.z : it.x
+      const along = tx !== 0 ? it.x - tx * 30 : it.z - tz * 30
+      const li = roads.find((idx) => {
+        const l = roadLines[idx]
+        return l.axis === rAxis && Math.abs(l.coord - rCoord) < 0.5 && along >= l.from && along <= l.to
+      })
+      if (li === undefined) continue
+      const rx = -tz
+      const rz = tx
+      const sign = tx > 0 || tz < 0 ? 1 : -1
+      const base = roadLines[li].major ? [4, 7.5, 11] : [4.5]
+      const approachLanes = base.map((v) => +(v * sign).toFixed(1))
+      arms.push({
+        dirX: tx,
+        dirZ: tz,
+        road: li,
+        approachLanes,
+        exitLanes: approachLanes.slice(),
+        stopLine: { x: it.x - tx * 27 + rx * 7.5, z: it.z - tz * 27 + rz * 7.5 },
+        yieldLine: { x: it.x - tx * 34, z: it.z - tz * 34 },
+        signalGroup: tx !== 0 ? 'ew' : 'ns',
+      })
+    }
+    // four zebras per junction — but only where the crossed road actually
+    // extends past the box (three-way junctions miss one side)
+    const rlEw = roads.find((idx) => roadLines[idx].axis === 'x')
+    const rlNs = roads.find((idx) => roadLines[idx].axis === 'z')
+    for (const dir of [-1, 1] as const) {
+      const xa = dir > 0 ? it.x + 21 : it.x - 33
+      const xb = dir > 0 ? it.x + 33 : it.x - 21
+      const za = dir > 0 ? it.z + 21 : it.z - 33
+      const zb = dir > 0 ? it.z + 33 : it.z - 21
+      const ewSpans =
+        rlEw !== undefined && roadLines[rlEw].from <= xa && roadLines[rlEw].to >= xb
+      const nsSpans =
+        rlNs !== undefined && roadLines[rlNs].from <= za && roadLines[rlNs].to >= zb
+      if (ewSpans) {
+        const cz: Crossing = {
+          id: `cr-${i}-ew-${dir > 0 ? 'e' : 'w'}`,
+          axis: 'x',
+          intersection: i,
+          x0: xa,
+          x1: xb,
+          z0: it.z - 13,
+          z1: it.z + 13,
+          waitX: it.x + dir * 27.5,
+          waitZ: it.z - 17.5,
+        }
+        crossings.push(cz)
+        crossIds.push(cz.id)
+        roadLines[rlEw!].crossings.push(cz.id)
+      }
+      if (nsSpans) {
+        const cn: Crossing = {
+          id: `cr-${i}-ns-${dir > 0 ? 'n' : 's'}`,
+          axis: 'z',
+          intersection: i,
+          x0: it.x - 13,
+          x1: it.x + 13,
+          z0: za,
+          z1: zb,
+          waitX: it.x - 17.5,
+          waitZ: it.z + dir * 27.5,
+        }
+        crossings.push(cn)
+        crossIds.push(cn.id)
+        roadLines[rlNs!].crossings.push(cn.id)
+      }
+    }
+    for (const li of roads) roadLines[li].signalRefs.push(i)
+    return { id: `jn-${i}`, x: it.x, z: it.z, roads, arms, box: 16, crossings: crossIds, signalIdx: i }
+  })
+
   return {
     districts,
     buildings,
@@ -1233,6 +1444,17 @@ export function buildCityModel(): CityModel {
     searchIndex,
     registry,
     // extras consumed by renderers (kept on the model for a single source of truth)
-    ...({ bankRoads, quayRoad, roundabout, debugSkips: skips, intersections, busStops, benches, signs, parkingStalls } as object),
+    ...({
+      bankRoads,
+      quayRoad,
+      roundabout,
+      debugSkips: skips,
+      intersections: signalIntersections,
+      crossings,
+      busStops,
+      benches,
+      signs,
+      parkingStalls,
+    } as object),
   } as CityModel
 }

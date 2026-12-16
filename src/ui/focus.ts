@@ -38,20 +38,62 @@ export function nearestStreet(x: number, z: number): {
   return best
 }
 
-/** Camera goal for standing on a sidewalk looking down a street. */
+/** Camera goal for standing on a sidewalk at human eye height (1.7 m). */
 export function streetGoalAt(x: number, z: number): {
   pos: [number, number, number]
   target: [number, number, number]
 } {
   const s = nearestStreet(x, z)
-  // sidewalk offset: stand on the +normal side, look 34 m down the street
+  // sidewalk offset: stand on the +normal side, look down the street
   const nx = -s.dirZ
   const nz = s.dirX
   const off = s.major ? 18.5 : 9.5
   return {
-    pos: [s.px + nx * off + s.dirX * -6, 5.2, s.pz + nz * off + s.dirZ * -6],
-    target: [s.px + s.dirX * 34, 2.4, s.pz + s.dirZ * 34],
+    pos: [s.px + nx * off + s.dirX * -6, 1.7, s.pz + nz * off + s.dirZ * -6],
+    target: [s.px + s.dirX * 12, 1.62, s.pz + s.dirZ * 12],
   }
+}
+
+/** Street goal facing a specific building from the nearest sidewalk. */
+export function streetGoalForBuilding(b: Building): {
+  pos: [number, number, number]
+  target: [number, number, number]
+} {
+  const s = nearestStreet(b.x, b.z)
+  const nx = -s.dirZ
+  const nz = s.dirX
+  const side = (b.x - s.px) * nx + (b.z - s.pz) * nz >= 0 ? 1 : -1
+  const off = s.major ? 18.5 : 9.5
+  const along = Math.max(-46, Math.min(46, (b.x - s.px) * s.dirX + (b.z - s.pz) * s.dirZ))
+  const pos: [number, number, number] = [
+    s.px + nx * off * side + s.dirX * along,
+    1.7,
+    s.pz + nz * off * side + s.dirZ * along,
+  ]
+  const target: [number, number, number] = [b.x, Math.min(Math.max(b.h * 0.3, 3), 12), b.z]
+  return { pos, target }
+}
+
+/**
+ * Street entry for the current selection: a selected building gets a view
+ * near its entrance, otherwise the selected district, otherwise the city
+ * centre — used by the dock button and the street-mode transition alike.
+ */
+export function streetGoalForCurrent(): {
+  pos: [number, number, number]
+  target: [number, number, number]
+} {
+  const s = useCityStore.getState()
+  if (s.selectedBuildingId) {
+    const b = CITY.buildings.find((x) => x.id === s.selectedBuildingId)
+    if (b) return streetGoalForBuilding(b)
+  }
+  const d = DISTRICTS.find((x) => x.id === s.selectedDistrictId)
+  if (d) {
+    const f = districtFocus(d)
+    return streetGoalAt(f.target[0], f.target[1])
+  }
+  return streetGoalAt(OVERVIEW_TARGET[0], OVERVIEW_TARGET[2])
 }
 
 export function focusOverview() {

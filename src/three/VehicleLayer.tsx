@@ -1,10 +1,10 @@
-import { useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { useCityStore } from '../store/useCityStore'
 import { envState } from './env'
-import { approachState, crossFeed } from './signalTiming'
+import { approachState, crossFeed, vehFeed } from './signalTiming'
 import type { CityModel, Vehicle, VehicleKind } from '../data/types'
 
 // ---------------------------------------------------------------------------
@@ -111,6 +111,128 @@ function buildKindParts(k: VehicleKind): Record<Part, THREE.BufferGeometry> {
 }
 
 const KINDS: VehicleKind[] = ['car', 'taxi', 'bus', 'minibus', 'van', 'truck', 'motorcycle', 'emergency']
+
+/** previous-frame speed factor per vehicle (for yield decisions) */
+const lastFactor = new WeakMap<Vehicle, number>()
+
+/** collision half-extents [halfLen, halfWidth] per body style (metres) */
+const KIND_HALF: Record<VehicleKind, [number, number]> = {
+  car: [2.3, 0.95],
+  taxi: [2.3, 0.95],
+  van: [2.9, 1.05],
+  minibus: [2.9, 1.05],
+  bus: [4.9, 1.25],
+  truck: [4.2, 1.25],
+  emergency: [2.8, 1.0],
+  motorcycle: [0.8, 0.3],
+}
+
+// ---------------------------------------------------------------------------
+// Spatial obstruction (§9): parked vehicles live in a static grid built once;
+// movers are re-gridded every frame. Only the cells around a probe are
+// queried — never an all-vs-all scan.
+// ---------------------------------------------------------------------------
+type ParkEntry =
+  | { rect: 1; a: number; b: number; c: number; d: number }
+  | { rect: 0; x: number; z: number; r: number }
+
+const GRID_CELL = 10
+const gridKey = (cx: number, cz: number) => (cx + 4096) * 8192 + (cz + 4096)
+
+class SpatialGrid<T> {
+  cells = new Map<number, T[]>()
+  clear() {
+    this.cells.clear()
+  }
+  insertBox(x0: number, z0: number, x1: number, z1: number, e: T) {
+    const cx0 = Math.floor(x0 / GRID_CELL)
+    const cx1 = Math.floor(x1 / GRID_CELL)
+    const cz0 = Math.floor(z0 / GRID_CELL)
+    const cz1 = Math.floor(z1 / GRID_CELL)
+    for (let cx = cx0; cx <= cx1; cx++) {
+      for (let cz = cz0; cz <= cz1; cz++) {
+        const k = gridKey(cx, cz)
+        const a = this.cells.get(k)
+        if (a) a.push(e)
+        else this.cells.set(k, [e])
+      }
+    }
+  }
+  query(x0: number, z0: number, x1: number, z1: number): T[] {
+    const out: T[] = []
+    const cx0 = Math.floor(x0 / GRID_CELL)
+    const cx1 = Math.floor(x1 / GRID_CELL)
+    const cz0 = Math.floor(z0 / GRID_CELL)
+    const cz1 = Math.floor(z1 / GRID_CELL)
+    for (let cx = cx0; cx <= cx1; cx++) {
+      for (let cz = cz0; cz <= cz1; cz++) {
+        const a = this.cells.get(gridKey(cx, cz))
+        if (a) for (const e of a) out.push(e)
+      }
+    }
+    return out
+  }
+}
+
+/**
+ * How much a vehicle may proceed given parked obstructions straight ahead:
+ * 1 = clear, 0 = something occupies the path. Ray-vs-shape along the travel
+ * direction, eased over the last 5 m.
+ */
+function parkedFactor(
+  grid: SpatialGrid<ParkEntry>,
+  px: number,
+  pz: number,
+  dx: number,
+  dz: number,
+  maxT: number,
+): number {
+  const pad = 0.9 // half vehicle width
+  const hits = grid.query(
+    Math.min(px, px + dx * maxT) - 3,
+    Math.min(pz, pz + dz * maxT) - 3,
+    Math.max(px, px + dx * maxT) + 3,
+    Math.max(pz, pz + dz * maxT) + 3,
+  )
+  let best = 1
+  for (const e of hits) {
+    let t0 = -Infinity
+    let t1 = Infinity
+    if (e.rect) {
+      const a = e.a - pad
+      const b = e.b + pad
+      const c = e.c - pad
+      const d = e.d + pad
+      if (Math.abs(dx) > 1e-6) {
+        const ta = (dx > 0 ? a - px : b - px) / dx
+        const tb = (dx > 0 ? b - px : a - px) / dx
+        t0 = Math.max(t0, ta)
+        t1 = Math.min(t1, tb)
+      } else if (px < a || px > b) continue
+      if (Math.abs(dz) > 1e-6) {
+        const ta = (dz > 0 ? c - pz : d - pz) / dz
+        const tb = (dz > 0 ? d - pz : c - pz) / dz
+        t0 = Math.max(t0, ta)
+        t1 = Math.min(t1, tb)
+      } else if (pz < c || pz > d) continue
+      if (t0 > t1 || t1 <= 0) continue
+      if (t0 <= 0) return 0 // overlapping — hard stop
+      if (t0 < maxT) best = Math.min(best, Math.min(1, t0 / 5))
+    } else {
+      const r = e.r + pad
+      const ox = e.x - px
+      const oz = e.z - pz
+      const proj = ox * dx + oz * dz
+      if (proj <= 0 || proj > maxT + r) continue
+      const perp2 = ox * ox + oz * oz - proj * proj
+      if (perp2 > r * r) continue
+      const entry = proj - Math.sqrt(Math.max(0, r * r - perp2))
+      if (entry <= 0) return 0
+      if (entry < maxT) best = Math.min(best, Math.min(1, entry / 5))
+    }
+  }
+  return best
+}
 
 const paintMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.38, metalness: 0.42 })
 const glassMat = new THREE.MeshStandardMaterial({ color: '#1d2831', roughness: 0.12, metalness: 0.7 })
@@ -241,6 +363,7 @@ export function VehicleLayer({ model }: { model: CityModel }) {
     js: number[]
     jIdxs: number[]
     zebras: [number, number][]
+    mouths: { t: number; px: number; pz: number }[]
   }[]>([])
   useMemo(() => {
     stateRef.current = model.roadLines.map((l) => {
@@ -263,8 +386,54 @@ export function VehicleLayer({ model }: { model: CityModel }) {
           zebras.push([m.coord + 21, m.coord + 34], [m.coord - 34, m.coord - 21])
         }
       }
-      return { axis: l.axis, coord: l.coord, js, jIdxs, zebras }
+      // uncontrolled mouths: minor-road crossings (yield to major traffic;
+      // among minors the E–W road yields so nobody deadlocks)
+      const mouths: { t: number; px: number; pz: number }[] = []
+      if (!l.major) {
+        for (const m of model.roadLines) {
+          if (m.axis === l.axis) continue
+          if (!m.major && l.axis === 'z') continue // N–S minor has priority
+          if (l.axis === 'x') {
+            if (m.coord < l.from + 10 || m.coord > l.to - 10) continue
+            if (l.coord < m.from || l.coord > m.to) continue
+            mouths.push({ t: m.coord, px: m.coord, pz: l.coord })
+          } else {
+            if (m.coord < l.from + 10 || m.coord > l.to - 10) continue
+            if (l.coord < m.from || l.coord > m.to) continue
+            mouths.push({ t: m.coord, px: l.coord, pz: m.coord })
+          }
+        }
+      }
+      return { axis: l.axis, coord: l.coord, js, jIdxs, zebras, mouths }
     })
+  }, [model])
+
+  // static obstruction grid: occupied parking bays + parked vehicles
+  const parkedGrid = useMemo(() => {
+    const g = new SpatialGrid<ParkEntry>()
+    for (const st of model.parkingStalls) {
+      if (!st.occupied) continue
+      const alongX = Math.abs(Math.sin(st.rot)) < 0.5
+      const hx = (alongX ? st.len : st.width) / 2 + 0.25
+      const hz = (alongX ? st.width : st.len) / 2 + 0.25
+      const e: ParkEntry = { rect: 1, a: st.x - hx, b: st.x + hx, c: st.z - hz, d: st.z + hz }
+      g.insertBox(e.a, e.c, e.b, e.d, e)
+    }
+    for (const v of model.vehicles) {
+      if (!v.parked || v.y >= 5) continue
+      let inBay = false
+      for (const st of model.parkingStalls) {
+        if (Math.abs(st.x - v.x) < 2.4 && Math.abs(st.z - v.z) < 2.4) {
+          inBay = true
+          break
+        }
+      }
+      if (inBay) continue
+      const r = 2.7 // off-bay parked car treated as a disc
+      const e: ParkEntry = { rect: 0, x: v.x, z: v.z, r }
+      g.insertBox(v.x - r, v.z - r, v.x + r, v.z + r, e)
+    }
+    return g
   }, [model])
 
   const dummy = useMemo(() => new THREE.Matrix4(), [])
@@ -281,6 +450,29 @@ export function VehicleLayer({ model }: { model: CityModel }) {
     if (!show || built.movers.length === 0) return
     const now = performance.now() / 1000
     const pedLive = now - crossFeed.t < 0.5
+
+    // live vehicle feed for pedestrian decisions (signalTiming.vehFeed)
+    if (vehFeed.x.length < built.movers.length) {
+      vehFeed.x = new Float32Array(built.movers.length)
+      vehFeed.z = new Float32Array(built.movers.length)
+      vehFeed.dx = new Float32Array(built.movers.length)
+      vehFeed.dz = new Float32Array(built.movers.length)
+      vehFeed.v = new Float32Array(built.movers.length)
+      vehFeed.k = new Float32Array(built.movers.length)
+    }
+    let feedN = 0
+
+    // movers re-gridded every frame for local obstruction queries (§9)
+    const mg = new SpatialGrid<{ v: Vehicle; x: number; z: number; dx: number; dz: number; hl: number; hw: number; sp: number }>()
+    for (const mv of built.movers) {
+      const line = model.roadLines[mv.lineIdx]
+      const dx = line && line.axis === 'x' ? mv.dir : 0
+      const dz = line && line.axis === 'z' ? mv.dir : 0
+      const [hl, hw] = KIND_HALF[mv.kind]
+      const sp = mv.speed * (lastFactor.get(mv.v) ?? 1)
+      mg.insertBox(mv.v.x - hl, mv.v.z - hl, mv.v.x + hl, mv.v.z + hl, { v: mv.v, x: mv.v.x, z: mv.v.z, dx, dz, hl, hw, sp })
+    }
+
     for (const mv of built.movers) {
       const line = model.roadLines[mv.lineIdx]
       const st = stateRef.current[mv.lineIdx]
@@ -320,6 +512,31 @@ export function VehicleLayer({ model }: { model: CityModel }) {
         }
       }
 
+      // --- uncontrolled major-road mouths: minor traffic yields -------------
+      if (!line.major && st.mouths.length > 0) {
+        for (const mo of st.mouths) {
+          const distTo = (mo.t - mv.t) * mv.dir
+          if (distTo <= 0 || distTo > 44) continue
+          let near = false
+          for (const o of mg.query(mo.px - 44, mo.pz - 44, mo.px + 44, mo.pz + 44)) {
+            if (o.v === mv.v) continue
+            const onOurAxis = line.axis === 'x' ? o.dz === 0 : o.dx === 0
+            if (onOurAxis) continue // traffic on our own corridor
+            if (o.sp < 1.2) continue // stopped cars never block forever
+            const ahead =
+              o.dx > 0 ? mo.px - o.x : o.dx < 0 ? o.x - mo.px : o.dz > 0 ? mo.pz - o.z : o.z - mo.pz
+            if (ahead < -6 || ahead > 42) continue
+            near = true
+            break
+          }
+          if (near) {
+            // ease to a hard stop12 m before the mouth until it is clear
+            if (distTo > 12) factor = Math.min(factor, Math.max(0, (distTo - 12) / 20))
+            else factor = 0
+          }
+        }
+      }
+
       // --- zebra crossings: crawl through, and yield to people in our lane --
       for (const [z0, z1] of st.zebras) {
         if (mv.t > z0 && mv.t < z1) factor = Math.min(factor, 0.42)
@@ -334,6 +551,34 @@ export function VehicleLayer({ model }: { model: CityModel }) {
             factor = 0
             break
           }
+        }
+      }
+
+      // --- obstruction: parked vehicles & queued traffic are solid ---------
+      {
+        const [hl, hw] = KIND_HALF[mv.kind]
+        const adx = line.axis === 'x' ? mv.dir : 0
+        const adz = line.axis === 'z' ? mv.dir : 0
+        const pf = parkedFactor(parkedGrid, mv.v.x, mv.v.z, adx, adz, 16)
+        if (pf < factor) factor = pf
+        // a vehicle in our lane ahead (car-following / queueing)
+        const fwd = hl + 9
+        for (const o of mg.query(
+          Math.min(mv.v.x, mv.v.x + adx * fwd) - 2,
+          Math.min(mv.v.z, mv.v.z + adz * fwd) - 2,
+          Math.max(mv.v.x, mv.v.x + adx * fwd) + 2,
+          Math.max(mv.v.z, mv.v.z + adz * fwd) + 2,
+        )) {
+          if (o.v === mv.v) continue
+          const ox = o.x - mv.v.x
+          const oz = o.z - mv.v.z
+          const l = ox * adx + oz * adz
+          if (l <= 0 || l > hl + o.hl + 2.2) continue
+          const lat = Math.abs(ox * -adz + oz * adx)
+          if (lat > hw + o.hw + 0.25) continue
+          const gap = l - hl - o.hl
+          const f = gap <= 0.6 ? 0 : Math.min(1, (gap - 0.6) / 3.4)
+          if (f < factor) factor = f
         }
       }
 
@@ -364,7 +609,19 @@ export function VehicleLayer({ model }: { model: CityModel }) {
       for (const part of ['paint', 'glass', 'wheel', 'lightF', 'lightR'] as Part[]) {
         parts[part].setMatrixAt(mv.slot, dummy)
       }
+
+      // publish to the pedestrian decision feed (actual current speed)
+      lastFactor.set(mv.v, factor)
+      vehFeed.x[feedN] = x
+      vehFeed.z[feedN] = z
+      vehFeed.dx[feedN] = line.axis === 'x' ? mv.dir : 0
+      vehFeed.dz[feedN] = line.axis === 'z' ? mv.dir : 0
+      vehFeed.v[feedN] = mv.speed * factor
+      vehFeed.k[feedN] = KINDS.indexOf(mv.kind)
+      feedN++
     }
+    vehFeed.n = feedN
+    vehFeed.t = now
     for (const k of KINDS) {
       const parts = built.meshes.get(k)!
       for (const part of ['paint', 'glass', 'wheel', 'lightF', 'lightR'] as Part[]) {
@@ -372,6 +629,16 @@ export function VehicleLayer({ model }: { model: CityModel }) {
       }
     }
   })
+
+  // automation surface: live vehicle feed for acceptance scripts
+  useEffect(() => {
+    const w = window as unknown as { __mc?: Record<string, unknown> }
+    w.__mc = w.__mc || {}
+    w.__mc.vehFeed = vehFeed
+    return () => {
+      if (w.__mc) delete w.__mc.vehFeed
+    }
+  }, [])
 
   if (!show) return null
 

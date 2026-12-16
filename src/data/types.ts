@@ -98,6 +98,89 @@ export interface RoadLine {
   to: number
   lanes: number
   major: boolean
+  /** stable road id for the future simulation engine */
+  id: string
+  category: 'avenue' | 'street' | 'highway' | 'ramp'
+  /** full carriageway width in metres */
+  width: number
+  /** posted speed limit (km/h) */
+  speedLimit: number
+  /** demo surface roads are two-way */
+  oneWay: boolean
+  /** indices into CityModel.intersections where this road is signalised */
+  signalRefs: number[]
+  /** which side carries the parallel parking strip (0 = none) */
+  parkingSide: 1 | -1 | 0
+  /** ids of crossings that lie across this road */
+  crossings: string[]
+}
+
+/** A single parking bay. Parallel bays sit alongside ordinary streets. */
+export interface ParkingSpace {
+  id: string
+  x: number
+  z: number
+  /** bay heading: 0 = along +X, π/2 = along +Z (parallel to the road) */
+  rot: number
+  /** bay length along the road / width across it (m) */
+  len: number
+  width: number
+  type: 'parallel' | 'perpendicular' | 'angled'
+  /** index into CityModel.roadLines */
+  road: number
+  /** occupied by a parked vehicle (kept in sync with CityModel.vehicles) */
+  occupied: boolean
+}
+
+/** One approach arm of a signalised intersection. */
+export interface IntersectionArm {
+  /** travel direction of vehicles using this approach (into the junction) */
+  dirX: number
+  dirZ: number
+  /** index into CityModel.roadLines of the approach road */
+  road: number
+  /** lateral lane offsets relative to the road centre (right-hand traffic) */
+  approachLanes: number[]
+  exitLanes: number[]
+  /** painted stop bar position */
+  stopLine: { x: number; z: number }
+  /** hold line at the far edge of the zebra crossing */
+  yieldLine: { x: number; z: number }
+  signalGroup: 'ew' | 'ns'
+}
+
+/** A pedestrian crossing (zebra) attached to an intersection. */
+export interface Crossing {
+  id: string
+  /** axis of the road being crossed: 'x' = east–west road */
+  axis: 'x' | 'z'
+  /** index into CityModel.intersections */
+  intersection: number
+  /** crossing footprint (rect over the carriageway) */
+  x0: number
+  z0: number
+  x1: number
+  z1: number
+  /** sidewalk waiting corner nearest the crossing start */
+  waitX: number
+  waitZ: number
+}
+
+/** Geographical + logical structure of an intersection. */
+export interface Intersection {
+  id: string
+  x: number
+  z: number
+  /** connected roadLine indices */
+  roads: number[]
+  /** one entry per approach direction that physically exists */
+  arms: IntersectionArm[]
+  /** conflict-zone half size (m) */
+  box: number
+  /** crossing ids controlled by this junction's signal group */
+  crossings: string[]
+  /** index used by signalTiming (position in the intersections array) */
+  signalIdx: number
 }
 
 export interface Polyline {
@@ -221,10 +304,12 @@ export interface CityModel {
   bankRoads: Polyline[]
   quayRoad: Polyline
   roundabout: { x: number; z: number; r: number }
-  /** major × major junction coordinates — traffic signals, crossings */
-  intersections: { x: number; z: number }[]
+  /** signalised junctions — traffic signals, crossings, control zones */
+  intersections: Intersection[]
   busStops: { x: number; z: number; rot: number }[]
   benches: { x: number; z: number; rot: number }[]
   signs: { x: number; z: number; rot: number; kind: 'speed' | 'cross' | 'street' }[]
-  parkingStalls: { x: number; z: number; rot: number }[]
+  parkingStalls: ParkingSpace[]
+  /** all pedestrian crossings (zebras), referenced by intersections */
+  crossings: Crossing[]
 }
