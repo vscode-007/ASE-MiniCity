@@ -210,21 +210,21 @@ export function buildCityModel(): CityModel {
     const d = axis === 'x' ? half * 2 : b - a
     const x = axis === 'x' ? (a + b) / 2 : coord
     const z = axis === 'x' ? coord : (a + b) / 2
-    roads.push({ x, z, w, d, y: 0.15, kind: major ? 'avenue' : 'street' })
+    roads.push({ x, z, w, d, y: 0.15, kind: major ? 'avenue' : 'street', axis })
     roadLines.push({ axis, coord, from: a, to: b, lanes: major ? 3 : 2, major })
     // sidewalks
     const sw = 4
     if (axis === 'x') {
-      roads.push({ x, z: coord - half - sw / 2, w, d: sw, y: 0.3, kind: 'plaza' })
-      roads.push({ x, z: coord + half + sw / 2, w, d: sw, y: 0.3, kind: 'plaza' })
+      roads.push({ x, z: coord - half - sw / 2, w, d: sw, y: 0.3, kind: 'plaza', axis })
+      roads.push({ x, z: coord + half + sw / 2, w, d: sw, y: 0.3, kind: 'plaza', axis })
     } else {
-      roads.push({ x: coord - half - sw / 2, z, w: sw, d, y: 0.3, kind: 'plaza' })
-      roads.push({ x: coord + half + sw / 2, z, w: sw, d, y: 0.3, kind: 'plaza' })
+      roads.push({ x: coord - half - sw / 2, z, w: sw, d, y: 0.3, kind: 'plaza', axis })
+      roads.push({ x: coord + half + sw / 2, z, w: sw, d, y: 0.3, kind: 'plaza', axis })
     }
     // green median on avenues
     if (major) {
-      if (axis === 'x') roads.push({ x, z: coord, w, d: 3.4, y: 0.34, kind: 'median' })
-      else roads.push({ x: coord, z, w: 3.4, d, y: 0.34, kind: 'median' })
+      if (axis === 'x') roads.push({ x, z: coord, w, d: 3.4, y: 0.34, kind: 'median', axis })
+      else roads.push({ x: coord, z, w: 3.4, d, y: 0.34, kind: 'median', axis })
     }
   }
 
@@ -258,6 +258,58 @@ export function buildCityModel(): CityModel {
         }
       }
     }
+  }
+
+  // ---- clip sidewalk / median bands at crossing carriageways ---------------
+  // Bands are laid along their whole run, which would pave straight across
+  // every intersecting roadway (and let cars appear to drive over the
+  // pavement). Subtract each crossing corridor from the bands so they stop
+  // at the kerb of the road they meet.
+  {
+    const isBand = (r: RoadRect) => r.kind === 'plaza' || r.kind === 'median'
+    const asphalts = roads.filter((r) => !isBand(r))
+    const out: RoadRect[] = []
+    for (const b of roads) {
+      if (!isBand(b)) {
+        out.push(b)
+        continue
+      }
+      const alongX = b.w >= b.d // long axis of the band
+      const lo = alongX ? b.x - b.w / 2 : b.z - b.d / 2
+      const hi = alongX ? b.x + b.w / 2 : b.z + b.d / 2
+      const shortC = alongX ? b.z : b.x
+      const shortHalf = alongX ? b.d / 2 : b.w / 2
+      const cuts: [number, number][] = []
+      for (const a of asphalts) {
+        if (a.axis && b.axis && a.axis === b.axis) continue // parallel carriageway never crosses its own band
+        const aShortC = alongX ? a.z : a.x
+        const aShortHalf = alongX ? a.d / 2 : a.w / 2
+        if (Math.abs(aShortC - shortC) >= aShortHalf + shortHalf) continue // no overlap across
+        const aLo = alongX ? a.x - a.w / 2 : a.z - a.d / 2
+        const aHi = alongX ? a.x + a.w / 2 : a.z + a.d / 2
+        const cLo = Math.max(lo, aLo)
+        const cHi = Math.min(hi, aHi)
+        if (cHi > cLo + 0.01) cuts.push([cLo, cHi])
+      }
+      if (!cuts.length) {
+        out.push(b)
+        continue
+      }
+      cuts.sort((p, q) => p[0] - q[0])
+      let cursor = lo
+      const emit = (p0: number, p1: number) => {
+        if (p1 - p0 < 2) return
+        const c = (p0 + p1) / 2
+        out.push(alongX ? { ...b, x: c, w: p1 - p0 } : { ...b, z: c, d: p1 - p0 })
+      }
+      for (const [c0, c1] of cuts) {
+        if (c0 > cursor) emit(cursor, c0)
+        cursor = Math.max(cursor, c1)
+      }
+      emit(cursor, hi)
+    }
+    roads.length = 0
+    for (const r of out) roads.push(r)
   }
 
   // riverside boulevards
@@ -845,7 +897,9 @@ export function buildCityModel(): CityModel {
   for (const l of roadLines) {
     if (!l.major) continue
     const half = l.major ? 16 : 7
+    const jsL = junctions.get(roadLines.indexOf(l)) ?? []
     for (let t = l.from + 12; t < l.to - 12; t += 48) {
+      if (jsL.some((j) => Math.abs(t - j) < 18)) continue // keep junction boxes clear
       for (const side of [-1, 1]) {
         const x = l.axis === 'x' ? t : l.coord + (half - 1) * side
         const z = l.axis === 'x' ? l.coord + (half - 1) * side : t
@@ -1040,7 +1094,9 @@ export function buildCityModel(): CityModel {
   // along avenues (median + kerb)
   for (const l of roadLines) {
     if (!l.major) continue
+    const jsT = junctions.get(roadLines.indexOf(l)) ?? []
     for (let t = l.from + 16; t < l.to - 16; t += 34) {
+      if (jsT.some((j) => Math.abs(t - j) < 22)) continue // no median trees inside junctions
       const x = l.axis === 'x' ? t : l.coord
       const z = l.axis === 'x' ? l.coord : t
       if (waterDistance(x, z) < 16) continue

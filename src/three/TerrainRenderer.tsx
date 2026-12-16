@@ -141,23 +141,37 @@ function buildParksGeometry(model: CityModel): THREE.BufferGeometry {
     return segs.filter(([s0, s1]) => s1 - s0 > 3)
   }
 
+  // A park path must never render over a carriageway: cut it where it crosses
+  // a perpendicular road AND where it runs parallel inside a road corridor
+  // (a park centre line can fall inside a road — e.g. x=-10 in the x=0 avenue).
+  const PATH_HALF = 2.4
   const roadCutsForHPath = (z: number): [number, number][] => {
     const cuts: [number, number][] = []
     for (const l of model.roadLines) {
-      if (l.axis !== 'z') continue
-      if (z < l.from || z > l.to) continue
       const hw = (l.major ? 16 : 7) + 6
-      cuts.push([l.coord - hw, l.coord + hw])
+      if (l.axis === 'z') {
+        // path crosses this north–south road
+        if (z < l.from || z > l.to) continue
+        cuts.push([l.coord - hw, l.coord + hw])
+      } else if (Math.abs(z - l.coord) < (l.major ? 16 : 7) + PATH_HALF) {
+        // path lies inside this east–west carriageway — remove it along the road
+        cuts.push([l.from, l.to])
+      }
     }
     return cuts
   }
   const roadCutsForVPath = (x: number): [number, number][] => {
     const cuts: [number, number][] = []
     for (const l of model.roadLines) {
-      if (l.axis !== 'x') continue
-      if (x < l.from || x > l.to) continue
       const hw = (l.major ? 16 : 7) + 6
-      cuts.push([l.coord - hw, l.coord + hw])
+      if (l.axis === 'x') {
+        // path crosses this east–west road
+        if (x < l.from || x > l.to) continue
+        cuts.push([l.coord - hw, l.coord + hw])
+      } else if (Math.abs(x - l.coord) < (l.major ? 16 : 7) + PATH_HALF) {
+        // path lies inside this north–south carriageway — remove it along the road
+        cuts.push([l.from, l.to])
+      }
     }
     return cuts
   }

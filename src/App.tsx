@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Canvas } from '@react-three/fiber'
+import * as THREE from 'three'
 import { useCityStore, OVERVIEW_POS, OVERVIEW_TARGET } from './store/useCityStore'
 import { CITY } from './data/city'
 import { EnvironmentController } from './three/EnvironmentController'
@@ -64,10 +65,44 @@ export default function App() {
         shadows
         frameloop={debugFreeze ? 'never' : 'always'}
         dpr={[1, 1.75]}
-        onCreated={({ scene }) => {
+        onCreated={({ scene, camera }) => {
           if (import.meta.env.DEV) {
             const w = window as unknown as { __mc?: Record<string, unknown> }
-            if (w.__mc) w.__mc.scene = scene
+            if (w.__mc) {
+              w.__mc.scene = scene
+              // dev helper: identify what is rendered at a screen pixel
+              const ray = new THREE.Raycaster()
+              w.__mc.pick = (sx: number, sy: number) => {
+                ray.setFromCamera(
+                  new THREE.Vector2((sx / window.innerWidth) * 2 - 1, -(sy / window.innerHeight) * 2 + 1),
+                  camera,
+                )
+                const hits = ray.intersectObjects(scene.children, true)
+                return hits.slice(0, 6).map((h) => {
+                  const obj = h.object as THREE.Mesh
+                  const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material
+                  const sm = mat as THREE.MeshStandardMaterial | undefined
+                  obj.geometry.computeBoundingBox()
+                  const bb = obj.geometry.boundingBox
+                  const im = obj as THREE.InstancedMesh
+                  return {
+                    name: obj.name || obj.type,
+                    parent: obj.parent?.name || obj.parent?.type || '',
+                    point: [+h.point.x.toFixed(1), +h.point.y.toFixed(1), +h.point.z.toFixed(1)],
+                    baseColor: sm?.color ? `#${sm.color.getHexString()}` : null,
+                    vertexColors: !!sm?.vertexColors,
+                    instanced: im.isInstancedMesh ? im.count : 0,
+                    bbox: bb
+                      ? [
+                          [+bb.min.x.toFixed(1), +bb.min.z.toFixed(1)],
+                          [+bb.max.x.toFixed(1), +bb.max.z.toFixed(1)],
+                        ]
+                      : null,
+                    visible: obj.visible,
+                  }
+                })
+              }
+            }
           }
         }}
         gl={{ antialias: true, powerPreference: 'high-performance' }}

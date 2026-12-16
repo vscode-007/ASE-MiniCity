@@ -3,6 +3,7 @@ import { useFrame } from '@react-three/fiber'
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import type { CityModel } from '../data/types'
+import { junctionSeg } from './signalTiming'
 
 // ---------------------------------------------------------------------------
 // TrafficSignals — signalised junctions with vehicle heads (red/amber/green)
@@ -125,15 +126,11 @@ export function TrafficSignals({ model }: { model: CityModel }) {
 
   useFrame(() => {
     const t = performance.now() / 1000
-    const CYCLE = 16
     let dirtyVeh = false
     let dirtyPed = false
     for (let i = 0; i < built.n; i++) {
-      const local = (t + i * 1.7) % CYCLE
-      // segment in "axis-first" terms: 0 EW green, 1 EW amber, 2 NS green, 3 NS amber
-      let seg = local < 6.5 ? 0 : local < 8 ? 1 : local < 14.5 ? 2 : 3
-      // alternate which axis goes first per junction
-      if (i % 2 === 1) seg = seg < 2 ? seg + 2 : seg - 2
+      // shared cycle maths with VehicleLayer demo drivers (signalTiming.ts)
+      const seg = junctionSeg(i, t)
       if (built.lastSeg[i] === seg) continue
       built.lastSeg[i] = seg
       const ewGreen = seg === 0

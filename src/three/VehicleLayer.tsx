@@ -4,6 +4,7 @@ import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { useCityStore } from '../store/useCityStore'
 import { envState } from './env'
+import { approachState, crossFeed } from './signalTiming'
 import type { CityModel, Vehicle, VehicleKind } from '../data/types'
 
 // ---------------------------------------------------------------------------
@@ -234,14 +235,35 @@ export function VehicleLayer({ model }: { model: CityModel }) {
     return { meshes, movers, boatHullMesh, boatCabMesh }
   }, [model])
 
-  const stateRef = useRef<{ axis: 'x' | 'z'; coord: number; js: number[] }[]>([])
+  const stateRef = useRef<{
+    axis: 'x' | 'z'
+    coord: number
+    js: number[]
+    jIdxs: number[]
+    zebras: [number, number][]
+  }[]>([])
   useMemo(() => {
     stateRef.current = model.roadLines.map((l) => {
-      const js = model.intersections
-        .filter((it) => (l.axis === 'x' ? it.z : it.x) === l.coord)
-        .map((it) => (l.axis === 'x' ? it.x : it.z))
-        .sort((a, b) => a - b)
-      return { axis: l.axis, coord: l.coord, js }
+      const pairs = model.intersections
+        .map((it, idx) => ({ j: l.axis === 'x' ? it.x : it.z, idx, hit: (l.axis === 'x' ? it.z : it.x) === l.coord }))
+        .filter((p) => p.hit)
+        .sort((a, b) => a.j - b.j)
+      const js = pairs.map((p) => p.j)
+      const jIdxs = pairs.map((p) => p.idx)
+      // zebra crossings: crosswalk bars at ±21..34 m around every signalised
+      // junction, plus the minor-street crossings beside E-W avenues
+      // (zones mirror the markings drawn in RoadNetworkRenderer)
+      const zebras: [number, number][] = []
+      for (const j of js) zebras.push([j + 21, j + 34], [j - 34, j - 21])
+      if (l.axis === 'z' && !l.major) {
+        for (const m of model.roadLines) {
+          if (!m.major || m.axis !== 'x') continue
+          if (l.coord < m.from + 40 || l.coord > m.to - 40) continue
+          if (m.coord < l.from || m.coord > l.to) continue
+          zebras.push([m.coord + 21, m.coord + 34], [m.coord - 34, m.coord - 21])
+        }
+      }
+      return { axis: l.axis, coord: l.coord, js, jIdxs, zebras }
     })
   }, [model])
 
@@ -257,18 +279,74 @@ export function VehicleLayer({ model }: { model: CityModel }) {
     lightFMat.emissiveIntensity = envState.night * 1.8
     lightRMat.emissiveIntensity = envState.night * 1.1
     if (!show || built.movers.length === 0) return
+    const now = performance.now() / 1000
+    const pedLive = now - crossFeed.t < 0.5
     for (const mv of built.movers) {
       const line = model.roadLines[mv.lineIdx]
       const st = stateRef.current[mv.lineIdx]
       if (!line || !st) continue
-      // slow near junctions (visual demonstration of stop-and-go)
       let factor = 1
-      const along = mv.t
-      for (const j of st.js) {
-        const d = Math.abs(along - j)
-        if (d < 42) factor = Math.min(factor, 0.16 + 0.84 * Math.max(0, (d - 10) / 32))
+
+      // --- traffic rules: obey the signal at the junction ahead -------------
+      let nd = Infinity
+      let nk = -1
+      for (let k = 0; k < st.js.length; k++) {
+        const d = (st.js[k] - mv.t) * mv.dir
+        if (d > 0 && d < nd) {
+          nd = d
+          nk = k
+        }
       }
-      mv.t += mv.speed * factor * dt * mv.dir
+      let stopAlong: number | null = null
+      if (nk >= 0) {
+        const j = st.js[nk]
+        // hold at the far edge of the zebra (34 m from the junction centre)
+        const distToStop = nd - 34
+        const state = approachState(st.jIdxs[nk], line.axis === 'z', now)
+        const mustStop = state === 'red' || (state === 'amber' && distToStop > 14)
+        if (mustStop) {
+          if (distToStop > 0.4) {
+            // ease to a stop before the crossing
+            factor = Math.min(factor, Math.max(0, Math.min(1, distToStop / 26)))
+            stopAlong = j - mv.dir * 34
+          } else if (distToStop > -0.5) {
+            factor = 0 // held at the stop line
+          }
+          // already inside the junction: keep moving to clear it
+        } else {
+          // green / amber-to-roll: gentle approach caution
+          const d = Math.abs(mv.t - j)
+          if (d < 42) factor = Math.min(factor, 0.3 + 0.7 * Math.max(0, (d - 12) / 30))
+        }
+      }
+
+      // --- zebra crossings: crawl through, and yield to people in our lane --
+      for (const [z0, z1] of st.zebras) {
+        if (mv.t > z0 && mv.t < z1) factor = Math.min(factor, 0.42)
+      }
+      if (pedLive) {
+        for (let k = 0; k < crossFeed.n; k++) {
+          const alongP = line.axis === 'x' ? crossFeed.x[k] : crossFeed.z[k]
+          const latP = (line.axis === 'x' ? crossFeed.z[k] : crossFeed.x[k]) - st.coord
+          if (Math.abs(latP - mv.lane) > 3.4) continue
+          const ahead = (alongP - mv.t) * mv.dir
+          if (ahead > 0 && ahead < 18) {
+            factor = 0
+            break
+          }
+        }
+      }
+
+      const step = mv.speed * factor * dt * mv.dir
+      let nt = mv.t + step
+      if (
+        stopAlong !== null &&
+        (stopAlong - mv.t) * mv.dir > 0 &&
+        (stopAlong - nt) * mv.dir <= 0
+      ) {
+        nt = stopAlong // never cross the stop line while signals say stop
+      }
+      mv.t = nt
       const lo = line.from + 14
       const hi = line.to - 14
       if (mv.t > hi) { mv.t = hi; mv.dir = -1 }

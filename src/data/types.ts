@@ -86,6 +86,8 @@ export interface RoadRect {
   d: number
   y: number
   kind: 'street' | 'avenue' | 'highway' | 'ramp' | 'bridge' | 'plaza' | 'median'
+  /** orientation of the corridor this rect belongs to (sidewalks/medians included) */
+  axis?: 'x' | 'z'
 }
 
 export interface RoadLine {

@@ -4,6 +4,7 @@ import * as THREE from 'three'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { useCityStore } from '../store/useCityStore'
 import type { CityModel, Person, PersonRole } from '../data/types'
+import { crossFeed } from './signalTiming'
 
 // ---------------------------------------------------------------------------
 // InhabitantsLayer — populated streets from the first frame.
@@ -411,7 +412,13 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
     meshes.hardhat.setMatrixAt(0, hide)
     meshes.cap.setMatrixAt(0, hide)
 
-    return { meshes, rt, bagSlot, hatSlot, capSlot, n }
+    // crossing pedestrians feed the demo-traffic yield check (signalTiming)
+    const crossIdx: number[] = []
+    rt.forEach((r, i) => {
+      if (r.mode === 'cross') crossIdx.push(i)
+    })
+
+    return { meshes, rt, bagSlot, hatSlot, capSlot, n, crossIdx }
   }, [model])
 
   // pose scratch
@@ -467,6 +474,19 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
       posePerson(rt, t, scratch, i, rootScratch)
 
     }
+
+    // publish live crossing-pedestrian positions for VehicleLayer yielding
+    if (crossFeed.x.length !== built.crossIdx.length) {
+      crossFeed.x = new Float32Array(built.crossIdx.length)
+      crossFeed.z = new Float32Array(built.crossIdx.length)
+    }
+    for (let k = 0; k < built.crossIdx.length; k++) {
+      const rp = built.rt[built.crossIdx[k]]
+      crossFeed.x[k] = rp.x
+      crossFeed.z[k] = rp.z
+    }
+    crossFeed.n = built.crossIdx.length
+    crossFeed.t = t
 
     // write matrices (posePerson already filled scratch arrays)
     for (const k of Object.keys(built.meshes) as PartName[]) {
