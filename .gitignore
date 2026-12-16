@@ -2,3 +2,8 @@ node_modules/
 dist/
 *.tsbuildinfo
 .DS_Store
+data/
+server/.dist/
+*.db
+*.db-shm
+*.db-wal
