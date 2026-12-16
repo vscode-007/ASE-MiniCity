@@ -5,6 +5,7 @@ import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
 import * as THREE from 'three'
 import { useCityStore, OVERVIEW_POS, OVERVIEW_TARGET } from '../store/useCityStore'
 import { districtFocus, DISTRICTS } from '../data/districts'
+import { streetGoalAt } from '../ui/focus'
 
 // ---------------------------------------------------------------------------
 // CameraController — smooth goal-based camera transitions on top of damped
@@ -22,6 +23,7 @@ export function CameraController() {
   const zoomPulse = useCityStore((s) => s.zoomPulse)
   const cameraMode = useCityStore((s) => s.cameraMode)
   const selectedDistrictId = useCityStore((s) => s.selectedDistrictId)
+  const keysRef = useRef<Set<string>>(new Set())
 
   // zoom in / out pulses
   useEffect(() => {
@@ -56,10 +58,14 @@ export function CameraController() {
         goalRef.current = { pos: new THREE.Vector3(...OVERVIEW_POS), tgt: new THREE.Vector3(...OVERVIEW_TARGET) }
       }
     } else if (st.cameraMode === 'street') {
+      // drop to kerbside height on the nearest street to the current target
       const t = controls.target.clone()
+      const d = DISTRICTS.find((x) => x.id === st.selectedDistrictId)
+      const f = d ? districtFocus(d).target : [t.x, t.z, 0]
+      const g = streetGoalAt(f[0], f[1])
       goalRef.current = {
-        pos: new THREE.Vector3(t.x + 62, 26, t.z + 118),
-        tgt: new THREE.Vector3(t.x, 7, t.z),
+        pos: new THREE.Vector3(...g.pos),
+        tgt: new THREE.Vector3(...g.target),
       }
     }
     // 'free' keeps the current view
@@ -75,6 +81,48 @@ export function CameraController() {
       goalRef.current = { pos: new THREE.Vector3(...g.pos), tgt: new THREE.Vector3(...g.target) }
     }
   }, [goalToken])
+
+  // street mode: allow the camera close to the ground / buildings
+  useEffect(() => {
+    const controls = controlsRef.current
+    if (!controls) return
+    const street = cameraMode === 'street'
+    controls.minDistance = street ? 6 : 70
+    controls.maxDistance = street ? 420 : 5400
+    // street goals look slightly upward from kerb height — permit it
+    controls.minPolarAngle = street ? 0.05 : 0.12
+    controls.maxPolarAngle = street ? Math.PI * 0.545 : Math.PI * 0.46
+  }, [cameraMode])
+
+  // street keyboard navigation (WASD / arrows, Q/E height)
+  useEffect(() => {
+    const down = new Set<string>()
+    const isNav = (code: string) =>
+      ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)
+    const onKeyD = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return
+      down.add(e.code)
+      keysRef.current = down
+      if (isNav(e.code)) e.preventDefault()
+    }
+    const onKeyU = (e: KeyboardEvent) => {
+      down.delete(e.code)
+      keysRef.current = down
+    }
+    const onBlur = () => {
+      down.clear()
+      keysRef.current = down
+    }
+    window.addEventListener('keydown', onKeyD)
+    window.addEventListener('keyup', onKeyU)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyD)
+      window.removeEventListener('keyup', onKeyU)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [])
 
   // hand control back to the user the moment they drag
   useEffect(() => {
@@ -127,7 +175,40 @@ export function CameraController() {
   }, [])
 
   useFrame((_, rawDt) => {
-    applyGoalStep(Math.min(rawDt, 0.05))
+    const dt = Math.min(rawDt, 0.05)
+    // keyboard driving in street mode
+    if (useCityStore.getState().cameraMode === 'street' && keysRef.current.size > 0) {
+      const controls = controlsRef.current
+      if (controls) {
+        const keys = keysRef.current
+        const cam = controls.object
+        const fwd = controls.target.clone().sub(cam.position)
+        fwd.y = 0
+        const fl = fwd.length() || 1
+        fwd.multiplyScalar(1 / fl)
+        const right = new THREE.Vector3(-fwd.z, 0, fwd.x)
+        const speed = (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 26 : 11) * dt
+        const move = new THREE.Vector3()
+        if (keys.has('KeyW') || keys.has('ArrowUp')) move.add(fwd)
+        if (keys.has('KeyS') || keys.has('ArrowDown')) move.sub(fwd)
+        if (keys.has('KeyA') || keys.has('ArrowLeft')) move.sub(right)
+        if (keys.has('KeyD') || keys.has('ArrowRight')) move.add(right)
+        let dy = 0
+        if (keys.has('KeyQ')) dy += speed * 0.85
+        if (keys.has('KeyE')) dy -= speed * 0.85
+        if (move.lengthSq() > 0 || dy !== 0) {
+          goalRef.current = null
+          if (useCityStore.getState().cameraGoal) useCityStore.setState({ cameraGoal: null })
+          if (move.lengthSq() > 0) move.normalize().multiplyScalar(speed)
+          move.y = dy
+          const ny = Math.max(2.5, Math.min(60, cam.position.y + move.y))
+          move.y = ny - cam.position.y
+          cam.position.add(move)
+          controls.target.add(move)
+        }
+      }
+    }
+    applyGoalStep(dt)
   })
 
   return (

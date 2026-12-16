@@ -1,0 +1,177 @@
+import { useMemo } from 'react'
+import { useFrame } from '@react-three/fiber'
+import * as THREE from 'three'
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
+import type { CityModel } from '../data/types'
+
+// ---------------------------------------------------------------------------
+// TrafficSignals — signalised junctions with vehicle heads (red/amber/green)
+// and pedestrian boxes, running a simple 16 s demo cycle with per-junction
+// phase offsets. Lamps are instanced and recoloured only on phase change.
+// ---------------------------------------------------------------------------
+
+const LAMP = {
+  redOn: new THREE.Color('#ff4a44'),
+  redOff: new THREE.Color('#48120f'),
+  amberOn: new THREE.Color('#ffb32a'),
+  amberOff: new THREE.Color('#4a3208'),
+  greenOn: new THREE.Color('#3ee06a'),
+  greenOff: new THREE.Color('#0e3d1e'),
+  pedRedOn: new THREE.Color('#ff5a50'),
+  pedRedOff: new THREE.Color('#48120f'),
+  pedGreenOn: new THREE.Color('#43e08a'),
+  pedGreenOff: new THREE.Color('#0e3d24'),
+}
+
+const box = (w: number, h: number, d: number, x: number, y: number, z = 0) => {
+  const g = new THREE.BoxGeometry(w, h, d)
+  g.translate(x, y, z)
+  return g
+}
+
+interface Signals {
+  n: number
+  /** approach i*4+k: travel dir, world pos, yaw */
+  approaches: { tx: number; tz: number; px: number; pz: number; yaw: number; ns: boolean }[]
+}
+
+export function TrafficSignals({ model }: { model: CityModel }) {
+
+  const built = useMemo(() => {
+    const its = model.intersections
+    const approaches: Signals['approaches'] = []
+    for (const it of its) {
+      for (const [tx, tz] of [[-1, 0], [1, 0], [0, -1], [0, 1]] as const) {
+        const rx = -tz
+        const rz = tx
+        // pole on the near-right corner of the approach, on the sidewalk
+        const px = it.x - tx * 26 + rx * 12.5
+        const pz = it.z - tz * 26 + rz * 12.5
+        const yaw = Math.atan2(-tz, tx)
+        approaches.push({ tx, tz, px, pz, yaw, ns: tx === 0 })
+      }
+    }
+    const n = its.length
+    const na = approaches.length
+
+    const poleGeo = box(0.15, 5.4, 0.15, 0, 2.7)
+    const headGeo = mergeGeometries([
+      box(0.34, 1.18, 0.9, 0, 0, 0),
+      box(0.5, 0.1, 1.0, -0.1, 0.62, 0), // hood
+    ], false)!
+    const pedGeo = box(0.28, 0.72, 0.5, 0, 0, 0)
+    const lampGeo = new THREE.SphereGeometry(0.105, 8, 6)
+    const pedLampGeo = new THREE.SphereGeometry(0.08, 8, 6)
+
+    const mkInst = (geo: THREE.BufferGeometry, count: number, mat: THREE.Material, shadows = false) => {
+      const m = new THREE.InstancedMesh(geo, mat, count)
+      m.frustumCulled = false
+      if (shadows) m.castShadow = true
+      return m
+    }
+    const poleMat = new THREE.MeshStandardMaterial({ color: '#2f343a', roughness: 0.6, metalness: 0.55 })
+    const headMat = new THREE.MeshStandardMaterial({ color: '#23272c', roughness: 0.7, metalness: 0.3 })
+    const lampMat = new THREE.MeshBasicMaterial({ color: '#ffffff' })
+
+    const poles = mkInst(poleGeo, na, poleMat, true)
+    const heads = mkInst(headGeo, na, headMat, true)
+    const pedBoxes = mkInst(pedGeo, na, headMat, true)
+    const vehLamps = mkInst(lampGeo, na * 3, lampMat)
+    const pedLamps = mkInst(pedLampGeo, na * 2, lampMat)
+
+    const m = new THREE.Matrix4()
+    const q = new THREE.Quaternion()
+    const p = new THREE.Vector3()
+    const one = new THREE.Vector3(1, 1, 1)
+    approaches.forEach((a, i) => {
+      q.setFromAxisAngle(new THREE.Vector3(0, 1, 0), a.yaw)
+      // pole
+      m.compose(p.set(a.px, 0.3, a.pz), q, one)
+      poles.setMatrixAt(i, m)
+      // head at pole top, shifted toward the carriageway (+X local)
+      m.compose(p.set(a.px, 5.1, a.pz).add(new THREE.Vector3(Math.cos(a.yaw) * 0.55, 0, -Math.sin(a.yaw) * 0.55)), q, one)
+      heads.setMatrixAt(i, m)
+      // pedestrian box lower on the pole
+      m.compose(p.set(a.px, 2.6, a.pz).add(new THREE.Vector3(Math.cos(a.yaw) * 0.3, 0, -Math.sin(a.yaw) * 0.3)), q, one)
+      pedBoxes.setMatrixAt(i, m)
+      // lamps: red, amber, green stacked on the head front (+X local)
+      for (let k = 0; k < 3; k++) {
+        const ly = 5.1 + [0.38, 0, -0.38][k]
+        m.compose(
+          p.set(a.px, ly, a.pz).add(new THREE.Vector3(Math.cos(a.yaw) * 0.74, 0, -Math.sin(a.yaw) * 0.74)),
+          q,
+          one,
+        )
+        vehLamps.setMatrixAt(i * 3 + k, m)
+        vehLamps.setColorAt(i * 3 + k, LAMP.redOff)
+      }
+      for (let k = 0; k < 2; k++) {
+        const ly = 2.6 + [0.17, -0.17][k]
+        m.compose(
+          p.set(a.px, ly, a.pz).add(new THREE.Vector3(Math.cos(a.yaw) * 0.5, 0, -Math.sin(a.yaw) * 0.5)),
+          q,
+          one,
+        )
+        pedLamps.setMatrixAt(i * 2 + k, m)
+        pedLamps.setColorAt(i * 2 + k, LAMP.pedRedOff)
+      }
+    })
+
+    const phase = new Int8Array(n) // segment index 0..3 (EWg, EWa, NSg, NSa) after axis mapping
+    const lastSeg = new Int8Array(n).fill(-1)
+
+    return { n, na, approaches, poles, heads, pedBoxes, vehLamps, pedLamps, phase, lastSeg, its }
+  }, [model])
+
+  useFrame(() => {
+    const t = performance.now() / 1000
+    const CYCLE = 16
+    let dirtyVeh = false
+    let dirtyPed = false
+    for (let i = 0; i < built.n; i++) {
+      const local = (t + i * 1.7) % CYCLE
+      // segment in "axis-first" terms: 0 EW green, 1 EW amber, 2 NS green, 3 NS amber
+      let seg = local < 6.5 ? 0 : local < 8 ? 1 : local < 14.5 ? 2 : 3
+      // alternate which axis goes first per junction
+      if (i % 2 === 1) seg = seg < 2 ? seg + 2 : seg - 2
+      if (built.lastSeg[i] === seg) continue
+      built.lastSeg[i] = seg
+      const ewGreen = seg === 0
+      const ewAmber = seg === 1
+      const nsGreen = seg === 2
+      const nsAmber = seg === 3
+      for (let k = 0; k < 4; k++) {
+        const a = built.approaches[i * 4 + k]
+        const green = a.ns ? nsGreen : ewGreen
+        const amber = a.ns ? nsAmber : ewAmber
+        built.vehLamps.setColorAt(i * 4 * 3 + k * 3 + 0, green || amber ? LAMP.redOff : LAMP.redOn)
+        built.vehLamps.setColorAt(i * 4 * 3 + k * 3 + 1, amber ? LAMP.amberOn : LAMP.amberOff)
+        built.vehLamps.setColorAt(i * 4 * 3 + k * 3 + 2, green ? LAMP.greenOn : LAMP.greenOff)
+        // pedestrians cross when their parallel traffic has red
+        const pedGreen = a.ns ? !nsGreen && !nsAmber : !ewGreen && !ewAmber
+        built.pedLamps.setColorAt(i * 4 * 2 + k * 2 + 0, pedGreen ? LAMP.pedRedOff : LAMP.pedRedOn)
+        built.pedLamps.setColorAt(i * 4 * 2 + k * 2 + 1, pedGreen ? LAMP.pedGreenOn : LAMP.pedGreenOff)
+        dirtyVeh = true
+        dirtyPed = true
+      }
+    }
+    if (dirtyVeh) built.vehLamps.instanceColor!.needsUpdate = true
+    if (dirtyPed) built.pedLamps.instanceColor!.needsUpdate = true
+  })
+
+  // one-shot colour init
+  useMemo(() => {
+    if (built.vehLamps.instanceColor) built.vehLamps.instanceColor.needsUpdate = true
+    if (built.pedLamps.instanceColor) built.pedLamps.instanceColor.needsUpdate = true
+  }, [built])
+
+  return (
+    <group>
+      <primitive object={built.poles} />
+      <primitive object={built.heads} />
+      <primitive object={built.pedBoxes} />
+      <primitive object={built.vehLamps} />
+      <primitive object={built.pedLamps} />
+    </group>
+  )
+}

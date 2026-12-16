@@ -11,6 +11,8 @@ import { VegetationRenderer } from './three/VegetationRenderer'
 import { VehicleLayer } from './three/VehicleLayer'
 import { InhabitantsLayer } from './three/InhabitantsLayer'
 import { StreetlightLayer } from './three/StreetlightLayer'
+import { TrafficSignals } from './three/TrafficSignals'
+import { StreetFurniture } from './three/StreetFurniture'
 import { LandmarksLayer } from './three/LandmarksLayer'
 import { DistrictLayer } from './three/DistrictLayer'
 import { CameraController } from './three/CameraController'
@@ -62,6 +64,12 @@ export default function App() {
         shadows
         frameloop={debugFreeze ? 'never' : 'always'}
         dpr={[1, 1.75]}
+        onCreated={({ scene }) => {
+          if (import.meta.env.DEV) {
+            const w = window as unknown as { __mc?: Record<string, unknown> }
+            if (w.__mc) w.__mc.scene = scene
+          }
+        }}
         gl={{ antialias: true, powerPreference: 'high-performance' }}
         camera={{ fov: 42, near: 2, far: 16000, position: OVERVIEW_POS }}
         onPointerMissed={() => useCityStore.getState().selectBuilding(null)}
@@ -75,6 +83,8 @@ export default function App() {
         <VegetationRenderer model={CITY} />
         <VehicleLayer model={CITY} />
         <StreetlightLayer model={CITY} />
+        <TrafficSignals model={CITY} />
+        <StreetFurniture model={CITY} />
         <InhabitantsLayer model={CITY} />
         <DistrictLayer model={CITY} />
         <CameraController />

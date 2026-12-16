@@ -60,7 +60,7 @@ function buildTerrainGeometry(): THREE.BufferGeometry {
       }
       // darken right at the waterline (wet banks)
       const wd = waterDistance(x, z)
-      if (wd < 8 && wd > -4) tmp.multiplyScalar(0.72)
+      if (wd < 8 && wd > -4) tmp.multiplyScalar(0.9)
 
       col[p * 3] = tmp.r
       col[p * 3 + 1] = tmp.g
@@ -118,25 +118,71 @@ function buildParksGeometry(model: CityModel): THREE.BufferGeometry {
     arr.pos.push(x0, y, z0, x1, y, z0, x1, y, z1, x0, y, z1)
     for (let i = 0; i < 4; i++) arr.col.push(c.r, c.g, c.b)
     arr.uv.push(0, 0, (x1 - x0) / 8, 0, (x1 - x0) / 8, (z1 - z0) / 8, 0, (z1 - z0) / 8)
-    arr.idx.push(b, b + 1, b + 2, b, b + 2, b + 3)
+    // front face +Y (visible from above)
+    arr.idx.push(b, b + 2, b + 1, b, b + 3, b + 2)
+  }
+
+  // Roads sit at y 0.15 — parks must stay below them, and park paths must not
+  // bridge across carriageways, so paths are clipped around road corridors.
+  const cutSegments = (a: number, b: number, cuts: [number, number][]): [number, number][] => {
+    let segs: [number, number][] = [[a, b]]
+    for (const [c0, c1] of cuts) {
+      const next: [number, number][] = []
+      for (const [s0, s1] of segs) {
+        if (c1 <= s0 || c0 >= s1) {
+          next.push([s0, s1])
+          continue
+        }
+        if (c0 > s0) next.push([s0, c0])
+        if (c1 < s1) next.push([c1, s1])
+      }
+      segs = next
+    }
+    return segs.filter(([s0, s1]) => s1 - s0 > 3)
+  }
+
+  const roadCutsForHPath = (z: number): [number, number][] => {
+    const cuts: [number, number][] = []
+    for (const l of model.roadLines) {
+      if (l.axis !== 'z') continue
+      if (z < l.from || z > l.to) continue
+      const hw = (l.major ? 16 : 7) + 6
+      cuts.push([l.coord - hw, l.coord + hw])
+    }
+    return cuts
+  }
+  const roadCutsForVPath = (x: number): [number, number][] => {
+    const cuts: [number, number][] = []
+    for (const l of model.roadLines) {
+      if (l.axis !== 'x') continue
+      if (x < l.from || x > l.to) continue
+      const hw = (l.major ? 16 : 7) + 6
+      cuts.push([l.coord - hw, l.coord + hw])
+    }
+    return cuts
   }
 
   model.parks.forEach((park, i) => {
     const { x0, z0, x1, z1 } = park.rect
     const c = park.kind === 'plaza' ? pathC : park.kind === 'green' ? lawn : i % 2 ? green : green2
-    quad({ pos, col, uv, idx }, x0, z0, x1, z1, 0.24, c)
-    // crossing paths
+    // below road decks so carriageways always stay visible
+    quad({ pos, col, uv, idx }, x0, z0, x1, z1, 0.06, c)
+    // crossing paths (clipped around roads)
     if (park.kind !== 'plaza' && x1 - x0 > 90 && z1 - z0 > 90) {
       const cx = (x0 + x1) / 2
       const cz = (z0 + z1) / 2
-      quad({ pos: pathPos, col: pathCol, uv: pathUv, idx: pathIdx }, x0 + 4, cz - 2.4, x1 - 4, cz + 2.4, 0.3, pathC)
-      quad({ pos: pathPos, col: pathCol, uv: pathUv, idx: pathIdx }, cx - 2.4, z0 + 4, cx + 2.4, z1 - 4, 0.3, pathC)
+      for (const [s0, s1] of cutSegments(x0 + 4, x1 - 4, roadCutsForHPath(cz))) {
+        quad({ pos: pathPos, col: pathCol, uv: pathUv, idx: pathIdx }, s0, cz - 2.4, s1, cz + 2.4, 0.3, pathC)
+      }
+      for (const [s0, s1] of cutSegments(z0 + 4, z1 - 4, roadCutsForVPath(cx))) {
+        quad({ pos: pathPos, col: pathCol, uv: pathUv, idx: pathIdx }, cx - 2.4, s0, cx + 2.4, s1, 0.3, pathC)
+      }
     }
     if (park.kind === 'plaza') {
       const cx = (x0 + x1) / 2
       const cz = (z0 + z1) / 2
       const r = Math.min(x1 - x0, z1 - z0) * 0.28
-      quad({ pos: pathPos, col: pathCol, uv: pathUv, idx: pathIdx }, cx - r, cz - r, cx + r, cz + r, 0.32, new THREE.Color('#8d8a80'))
+      quad({ pos: pathPos, col: pathCol, uv: pathUv, idx: pathIdx }, cx - r, cz - r, cx + r, cz + r, 0.08, new THREE.Color('#8d8a80'))
     }
   })
 

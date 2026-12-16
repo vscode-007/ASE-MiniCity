@@ -213,25 +213,27 @@ await step('click district via sidebar', async () => {
 })
 
 await step('dock toggles', async () => {
-  // initial: labels on, bounds off, inhabitants off
+  // initial: labels on, bounds off, inhabitants + vehicles on (visible by default)
   await page.click('button[title="Toggle district labels"]')
   await page.click('button[title="Toggle district boundaries"]')
-  await page.click('button[title="Toggle inhabitants visualization layer"]')
+  await page.click('button[title="Toggle inhabitants visibility"]')
+  await page.click('button[title="Toggle vehicle visibility"]')
   const st = await page.evaluate(() => {
     const s = window.__mc.store.getState()
-    return { labels: s.showLabels, bounds: s.showBoundaries, inh: s.showInhabitants }
+    return { labels: s.showLabels, bounds: s.showBoundaries, inh: s.showInhabitants, veh: s.showVehicles }
   })
-  if (st.labels !== false || st.bounds !== true || st.inh !== true)
+  if (st.labels !== false || st.bounds !== true || st.inh !== false || st.veh !== false)
     throw new Error(`bad toggle state ${JSON.stringify(st)}`)
   // restore
   await page.click('button[title="Toggle district labels"]')
   await page.click('button[title="Toggle district boundaries"]')
-  await page.click('button[title="Toggle inhabitants visualization layer"]')
+  await page.click('button[title="Toggle inhabitants visibility"]')
+  await page.click('button[title="Toggle vehicle visibility"]')
   const st2 = await page.evaluate(() => {
     const s = window.__mc.store.getState()
-    return { labels: s.showLabels, bounds: s.showBoundaries, inh: s.showInhabitants }
+    return { labels: s.showLabels, bounds: s.showBoundaries, inh: s.showInhabitants, veh: s.showVehicles }
   })
-  if (st2.labels !== true || st2.bounds !== false || st2.inh !== false)
+  if (st2.labels !== true || st2.bounds !== false || st2.inh !== true || st2.veh !== true)
     throw new Error(`restore failed ${JSON.stringify(st2)}`)
 })
 

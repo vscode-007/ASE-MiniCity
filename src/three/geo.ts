@@ -13,14 +13,14 @@ export class MeshBuilder {
   ids: number[] = []
   idx: number[] = []
 
-  private quad(
+  quad(
     ax: number, ay: number, az: number,
     bx: number, by: number, bz: number,
     cx: number, cy: number, cz: number,
     dx: number, dy: number, dz: number,
     nx: number, ny: number, nz: number,
     u1: number, v1: number,
-    color: THREE.Color, id: number,
+    color: THREE.Color, id = -1,
   ) {
     const base = this.pos.length / 3
     this.pos.push(ax, ay, az, bx, by, bz, cx, cy, cz, dx, dy, dz)
@@ -41,23 +41,34 @@ export class MeshBuilder {
     color: THREE.Color, id: number,
     tileW = 16, tileH = 14.4,
     withTop = true,
+    rot = 0,
   ) {
-    const x0 = cx - w / 2
-    const x1 = cx + w / 2
-    const z0 = cz - d / 2
-    const z1 = cz + d / 2
+    const cos = Math.cos(rot)
+    const sin = Math.sin(rot)
+    const wx = (ox: number, oz: number) => cx + ox * cos - oz * sin
+    const wz = (ox: number, oz: number) => cz + ox * sin + oz * cos
+    const x0 = -w / 2
+    const x1 = w / 2
+    const z0 = -d / 2
+    const z1 = d / 2
     const y0 = cy
     const y1 = cy + h
-    // +X  (edge along -z then +y)
-    this.quad(x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1, 1, 0, 0, d / tileW, h / tileH, color, id)
-    // -X
-    this.quad(x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, -1, 0, 0, d / tileW, h / tileH, color, id)
-    // +Z
-    this.quad(x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1, 0, 0, 1, w / tileW, h / tileH, color, id)
-    // -Z
-    this.quad(x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, 0, 0, -1, w / tileW, h / tileH, color, id)
+    const a = [wx(x1, z1), wz(x1, z1)] // +X+Z corner
+    const b = [wx(x1, z0), wz(x1, z0)]
+    const c = [wx(x0, z0), wz(x0, z0)]
+    const e = [wx(x0, z1), wz(x0, z1)]
+    const nX: [number, number] = [cos, sin]
+    const nZ: [number, number] = [-sin, cos]
+    // +X face
+    this.quad(a[0], y0, a[1], b[0], y0, b[1], b[0], y1, b[1], a[0], y1, a[1], nX[0], 0, nX[1], d / tileW, h / tileH, color, id)
+    // -X face
+    this.quad(c[0], y0, c[1], e[0], y0, e[1], e[0], y1, e[1], c[0], y1, c[1], -nX[0], 0, -nX[1], d / tileW, h / tileH, color, id)
+    // +Z face
+    this.quad(e[0], y0, e[1], a[0], y0, a[1], a[0], y1, a[1], e[0], y1, e[1], nZ[0], 0, nZ[1], w / tileW, h / tileH, color, id)
+    // -Z face
+    this.quad(b[0], y0, b[1], c[0], y0, c[1], c[0], y1, c[1], b[0], y1, b[1], -nZ[0], 0, -nZ[1], w / tileW, h / tileH, color, id)
     if (withTop) {
-      this.quad(x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, 0, 1, 0, w / 4, d / 4, color, id)
+      this.quad(e[0], y1, e[1], a[0], y1, a[1], b[0], y1, b[1], c[0], y1, c[1], 0, 1, 0, w / 4, d / 4, color, id)
     }
   }
 
@@ -127,6 +138,36 @@ export class MeshBuilder {
     }
   }
 
+  /** Directional road arrow (shaft + head) lying on the XZ plane. */
+  arrowXZ(cx: number, cz: number, rot: number, len: number, color: THREE.Color, y: number, id = -1) {
+    const hw = 0.35
+    const headLen = Math.min(2.2, len * 0.36)
+    const headW = 0.95
+    const x0 = -len / 2
+    const x1 = len / 2 - headLen
+    const x2 = len / 2
+    const cos = Math.cos(rot)
+    const sin = Math.sin(rot)
+    const tp = (lx: number, lz: number): [number, number] => [cx + lx * cos - lz * sin, cz + lx * sin + lz * cos]
+    // shaft (quad)
+    const a = tp(x0, -hw)
+    const b = tp(x1, -hw)
+    const c = tp(x1, hw)
+    const d = tp(x0, hw)
+    this.quad(a[0], y, a[1], b[0], y, b[1], c[0], y, c[1], d[0], y, d[1], 0, 1, 0, 1, 1, color, id)
+    // head (two triangles via degenerate-free manual push)
+    const tip = tp(x2, 0)
+    const bl = tp(x1 - 0.05, -headW)
+    const br = tp(x1 - 0.05, headW)
+    const base = this.pos.length / 3
+    this.pos.push(tip[0], y, tip[1], bl[0], y, bl[1], br[0], y, br[1])
+    for (let i = 0; i < 3; i++) this.nor.push(0, 1, 0)
+    this.uv.push(0.5, 1, 0, 0, 1, 0)
+    for (let i = 0; i < 3; i++) this.col.push(color.r, color.g, color.b)
+    for (let i = 0; i < 3; i++) this.ids.push(id)
+    this.idx.push(base, base + 1, base + 2)
+  }
+
   /** Flat quad on the XZ plane (roads, decks, parks, markings). */
   planeXZ(cx: number, cz: number, w: number, d: number, y: number, color: THREE.Color, id = -1, rot = 0) {
     const hw = w / 2
@@ -142,7 +183,8 @@ export class MeshBuilder {
     this.uv.push(0, 0, w / 4, 0, w / 4, d / 4, 0, d / 4)
     for (let i = 0; i < 4; i++) this.col.push(color.r, color.g, color.b)
     for (let i = 0; i < 4; i++) this.ids.push(id)
-    this.idx.push(base, base + 1, base + 2, base, base + 2, base + 3)
+    // winding must match box() tops: front faces point +Y (seen from above)
+    this.idx.push(base, base + 2, base + 1, base, base + 3, base + 2)
   }
 
   build(): THREE.BufferGeometry {

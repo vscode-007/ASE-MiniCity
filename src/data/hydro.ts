@@ -172,7 +172,7 @@ export function terrainHeight(x: number, z: number): number {
     h += far * 0.012
   } else {
     // very slight undulation inside the city (keeps ground from looking dead flat)
-    h = fbm(x * 0.004, z * 0.004) * 0.5 - 0.25
+    h = fbm(x * 0.004, z * 0.004) * 0.1 - 0.14
   }
 
   // coastline: the countryside drops into the open sea beyond ~4.5 km

@@ -22,6 +22,7 @@ interface CityState {
   showLabels: boolean
   showBoundaries: boolean
   showInhabitants: boolean
+  showVehicles: boolean
   liveOn: boolean
   sidePanel: SidePanel
   searchOpen: boolean
@@ -48,6 +49,7 @@ interface CityState {
   toggleLabels: () => void
   toggleBoundaries: () => void
   toggleInhabitants: () => void
+  toggleVehicles: () => void
   toggleLive: () => void
   setSidePanel: (p: SidePanel) => void
   setSearchOpen: (v: boolean) => void
@@ -72,7 +74,8 @@ export const useCityStore = create<CityState>((set, get) => ({
   sidebarOpen: true,
   showLabels: true,
   showBoundaries: false,
-  showInhabitants: false,
+  showInhabitants: true,
+  showVehicles: true,
   liveOn: false,
   sidePanel: 'none',
   searchOpen: false,
@@ -99,6 +102,7 @@ export const useCityStore = create<CityState>((set, get) => ({
   toggleLabels: () => set((s) => ({ showLabels: !s.showLabels })),
   toggleBoundaries: () => set((s) => ({ showBoundaries: !s.showBoundaries })),
   toggleInhabitants: () => set((s) => ({ showInhabitants: !s.showInhabitants })),
+  toggleVehicles: () => set((s) => ({ showVehicles: !s.showVehicles })),
   toggleLive: () => set((s) => ({ liveOn: !s.liveOn })),
   setSidePanel: (p) => set((s) => ({ sidePanel: s.sidePanel === p ? 'none' : p })),
   setSearchOpen: (v) => set({ searchOpen: v }),
@@ -130,7 +134,8 @@ export const useCityStore = create<CityState>((set, get) => ({
       timeOfDay: 'day',
       showLabels: true,
       showBoundaries: false,
-      showInhabitants: false,
+      showInhabitants: true,
+      showVehicles: true,
       liveOn: false,
       cameraMode: 'overview',
       cameraGoal: OVERVIEW_GOAL(s.focusToken + 1),

@@ -1,6 +1,6 @@
 import { useCityStore, type TimeOfDay } from '../store/useCityStore'
 import { Icon, type IconName } from './Icon'
-import { focusOverview, focusDistrict } from './focus'
+import { focusOverview, focusDistrict, streetGoalAt } from './focus'
 import { DISTRICTS, districtFocus } from '../data/districts'
 import { OVERVIEW_POS, OVERVIEW_TARGET } from '../store/useCityStore'
 
@@ -51,16 +51,11 @@ export function BottomDock() {
   }
 
   const goStreet = () => {
+    // snap to the nearest real street around the current focus point
+    const t = s.cameraGoal?.target ?? OVERVIEW_TARGET
+    const g = streetGoalAt(t[0], t[2])
     s.setCameraMode('street')
-    // CameraController reacts to mode change; if already street, re-trigger via goal
-    if (s.cameraMode === 'street') {
-      const controlsTarget = s.cameraGoal?.target ?? OVERVIEW_TARGET
-      s.requestFocus(
-        [controlsTarget[0] + 62, 26, controlsTarget[2] + 118],
-        [controlsTarget[0], 7, controlsTarget[2]],
-        'street',
-      )
-    }
+    s.requestFocus(g.pos, g.target, 'street')
   }
 
   const goDistrict = () => {
@@ -87,7 +82,8 @@ export function BottomDock() {
 
       <DockButton icon="tag" label="Labels" title="Toggle district labels" active={s.showLabels} onClick={s.toggleLabels} />
       <DockButton icon="bounds" label="Bounds" title="Toggle district boundaries" active={s.showBoundaries} onClick={s.toggleBoundaries} />
-      <DockButton icon="users" label="Residents" title="Toggle inhabitants visualization layer" active={s.showInhabitants} onClick={s.toggleInhabitants} />
+      <DockButton icon="users" label="Residents" title="Toggle inhabitants visibility" active={s.showInhabitants} onClick={s.toggleInhabitants} />
+      <DockButton icon="car" label="Vehicles" title="Toggle vehicle visibility" active={s.showVehicles} onClick={s.toggleVehicles} />
       <DockButton
         icon="live"
         label="Live"

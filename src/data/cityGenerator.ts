@@ -13,6 +13,7 @@ import type {
   BuildingCategory,
   CityModel,
   District,
+  DistrictId,
   Landmark,
   Park,
   Person,
@@ -642,53 +643,164 @@ export function buildCityModel(): CityModel {
     ramps.push({ pts, width: 15 })
   }
 
+  // ---- street infrastructure data ------------------------------------------
+  const yawDXZ = (dx: number, dz: number) => Math.atan2(-dz, dx)
+  const intersections: { x: number; z: number }[] = []
+  const junctions = new Map<number, number[]>() // roadLine index -> along coords
+  for (let i = 0; i < roadLines.length; i++) {
+    for (let j = i + 1; j < roadLines.length; j++) {
+      const a = roadLines[i]
+      const b = roadLines[j]
+      if (a.axis === b.axis) continue
+      const ew = a.axis === 'x' ? a : b
+      const ns = a.axis === 'x' ? b : a
+      if (ns.coord < ew.from || ns.coord > ew.to) continue
+      if (ew.coord < ns.from || ew.coord > ns.to) continue
+      if (waterDistance(ns.coord, ew.coord) < 42) continue
+      if (Math.hypot(ns.coord - roundabout.x, ew.coord - roundabout.z) < 78) continue
+      if (!ew.major || !ns.major) continue
+      intersections.push({ x: ns.coord, z: ew.coord })
+      const liEw = roadLines.indexOf(ew)
+      const liNs = roadLines.indexOf(ns)
+      if (!junctions.has(liEw)) junctions.set(liEw, [])
+      if (!junctions.has(liNs)) junctions.set(liNs, [])
+      junctions.get(liEw)!.push(ns.coord)
+      junctions.get(liNs)!.push(ew.coord)
+    }
+  }
+
+  const busStops: { x: number; z: number; rot: number }[] = []
+  for (const l of roadLines) {
+    if (!l.major) continue
+    for (let t = l.from + 80; t < l.to - 80; t += rng.float(190, 340)) {
+      if (!rng.chance(0.6)) continue
+      const side = rng.chance(0.5) ? 1 : -1
+      const off = 18.4 * side
+      const x = l.axis === 'x' ? t : l.coord + off
+      const z = l.axis === 'x' ? l.coord + off : t
+      if (waterDistance(x, z) < 22) continue
+      if (isExcluded(x, z)) continue
+      const js = junctions.get(roadLines.indexOf(l)) ?? []
+      if (js.some((j) => Math.abs(t - j) < 40)) continue
+      const rot = l.axis === 'x' ? (side > 0 ? -Math.PI / 2 : Math.PI / 2) : side > 0 ? Math.PI : 0
+      busStops.push({ x, z, rot })
+    }
+  }
+
+  const benches: { x: number; z: number; rot: number }[] = []
+  for (const pk of parks) {
+    const w = pk.rect.x1 - pk.rect.x0
+    const dd = pk.rect.z1 - pk.rect.z0
+    const n = Math.max(2, Math.min(9, Math.floor((w * dd) / 2400)))
+    for (let i = 0; i < n; i++) {
+      const edge = i % 4
+      const tt = 0.14 + 0.72 * (((i * 37) % 100) / 100)
+      let x: number
+      let z: number
+      let rot: number
+      if (edge === 0) { x = pk.rect.x0 + w * tt; z = pk.rect.z0 + 3.2; rot = -Math.PI / 2 }
+      else if (edge === 1) { x = pk.rect.x0 + w * tt; z = pk.rect.z1 - 3.2; rot = Math.PI / 2 }
+      else if (edge === 2) { x = pk.rect.x0 + 3.2; z = pk.rect.z0 + dd * tt; rot = 0 }
+      else { x = pk.rect.x1 - 3.2; z = pk.rect.z0 + dd * tt; rot = Math.PI }
+      benches.push({ x, z, rot })
+    }
+  }
+
+  const signs: { x: number; z: number; rot: number; kind: 'speed' | 'cross' | 'street' }[] = []
+  intersections.forEach((it, i) => {
+    if (i % 2 === 1) return
+    signs.push({ x: it.x + 21, z: it.z + 19.5, rot: yawDXZ(-1, 0), kind: 'speed' })
+    signs.push({ x: it.x - 19.5, z: it.z - 21, rot: yawDXZ(1, 0), kind: 'speed' })
+    signs.push({ x: it.x - 21, z: it.z + 19.5, rot: yawDXZ(0, -1), kind: 'cross' })
+    signs.push({ x: it.x + 19.5, z: it.z - 21, rot: yawDXZ(0, 1), kind: 'street' })
+  })
+
+  const parkingStalls: { x: number; z: number; rot: number }[] = []
+  roadLines.forEach((l, li) => {
+    if (!l.major) return
+    const js = junctions.get(li) ?? []
+    const side = li % 2 === 0 ? 1 : -1
+    const off = 13.9 * side
+    for (let t = l.from + 26; t < l.to - 26; t += 6.2) {
+      if (js.some((j) => Math.abs(t - j) < 36)) continue
+      const x = l.axis === 'x' ? t : l.coord + off
+      const z = l.axis === 'x' ? l.coord + off : t
+      if (waterDistance(x, z) < 15) continue
+      if (isExcluded(x, z)) continue
+      const rot = l.axis === 'x' ? 0 : Math.PI / 2
+      parkingStalls.push({ x, z, rot })
+    }
+  })
+
   // ---- vehicles ------------------------------------------------------------
   const CAR_COLORS = ['#e8e9ea', '#cfd3d6', '#8d949a', '#3c4247', '#2b5f8a', '#7a2f2f', '#d9dde0', '#5c6469', '#b8bcc0']
-  const placeVehiclesOnLine = (l: RoadLine) => {
+  const COLORS_BY_KIND: Record<Vehicle['kind'], string[]> = {
+    car: CAR_COLORS,
+    taxi: ['#e8c33a', '#f0d24a'],
+    bus: ['#3f6ba8', '#c9cdd2', '#2f7a5f'],
+    minibus: ['#dfe3e6', '#8fa8bf'],
+    van: ['#e8eaec', '#cfd3d6', '#5c6469', '#3f6ba8'],
+    truck: ['#c9cdd2', '#8d949a', '#a85a3f'],
+    motorcycle: ['#2b2f34', '#8a2f2f', '#3f5f8a'],
+    emergency: ['#f2f3f4', '#e8eaec'],
+  }
+  const kindRollFor = (major: boolean): Vehicle['kind'] => {
+    const r = rng.float(0, 1)
+    if (r < 0.6) return 'car'
+    if (r < 0.68) return 'taxi'
+    if (r < 0.76) return 'van'
+    if (r < 0.8) return 'motorcycle'
+    if (r < 0.85) return major ? 'bus' : 'minibus'
+    if (r < 0.9) return 'minibus'
+    if (r < 0.965) return major ? 'truck' : 'van'
+    return 'emergency'
+  }
+  /** yaw for travelling along (dx,dz) with +X = vehicle forward */
+  const yawFor = (dx: number, dz: number) => Math.atan2(-dz, dx)
+
+  const placeVehiclesOnLine = (l: RoadLine, lineIdx: number) => {
     const half = l.major ? 16 : 7
     const dir = rng.chance(0.5) ? 1 : -1
-    for (let t = l.from + 10; t < l.to - 10; t += rng.float(55, 130)) {
-      if (rng.chance(0.35)) continue
+    for (let t = l.from + 10; t < l.to - 10; t += rng.float(38, 95)) {
+      if (rng.chance(0.3)) continue
       const lane = rng.float(3.5, half - 3)
       const x = l.axis === 'x' ? t : l.coord + lane * dir
       const z = l.axis === 'x' ? l.coord + lane * dir : t
       if (waterDistance(x, z) < 12) continue
-      const kindRoll = rng.float(0, 1)
-      const kind: Vehicle['kind'] = kindRoll < 0.72 ? 'car' : kindRoll < 0.85 ? 'van' : kindRoll < 0.94 ? 'bus' : 'truck'
-      const rot = l.axis === 'x' ? (dir > 0 ? 0 : Math.PI) : dir > 0 ? Math.PI / 2 : -Math.PI / 2
-      vehicles.push({ x, z, rot, kind, color: rng.pick(CAR_COLORS), parked: false, y: 0 })
+      const kind = kindRollFor(l.major)
+      const travel = l.axis === 'x' ? [dir, 0] : [0, dir]
+      const rot = yawFor(travel[0], travel[1])
+      const v: Vehicle = { x, z, rot, kind, color: rng.pick(COLORS_BY_KIND[kind]), parked: false, y: 0 }
+      // demo movement on ground roads only (visual demonstration)
+      if (kind !== 'motorcycle' || rng.chance(0.6)) {
+        if (rng.chance(0.3)) {
+          v.demo = { lineIdx, dir: dir as 1 | -1, speed: rng.float(7, 13), t }
+        }
+      }
+      vehicles.push(v)
       // oncoming lane
       if (rng.chance(0.6)) {
         const lane2 = rng.float(3.5, half - 3)
         const x2 = l.axis === 'x' ? t + rng.float(-8, 8) : l.coord - lane2 * dir
         const z2 = l.axis === 'x' ? l.coord - lane2 * dir : t + rng.float(-8, 8)
         if (waterDistance(x2, z2) > 12) {
-          vehicles.push({ x: x2, z: z2, rot: l.axis === 'x' ? (dir > 0 ? Math.PI : 0) : dir > 0 ? -Math.PI / 2 : Math.PI / 2, kind: rng.chance(0.8) ? 'car' : 'van', color: rng.pick(CAR_COLORS), parked: false, y: 0 })
+          const k2 = kindRollFor(l.major)
+          const travel2 = l.axis === 'x' ? [-dir, 0] : [0, -dir]
+          const v2: Vehicle = { x: x2, z: z2, rot: yawFor(travel2[0], travel2[1]), kind: k2, color: rng.pick(COLORS_BY_KIND[k2]), parked: false, y: 0 }
+          if (rng.chance(0.3)) v2.demo = { lineIdx, dir: (-dir) as 1 | -1, speed: rng.float(7, 13), t: l.axis === 'x' ? x2 : z2 }
+          vehicles.push(v2)
         }
       }
     }
-    // parked cars along the curb
-    if (l.major) {
-      for (let t = l.from + 20; t < l.to - 20; t += rng.float(26, 60)) {
-        if (rng.chance(0.45)) continue
-        const side = rng.chance(0.5) ? 1 : -1
-        const off = half - 1.8
-        const x = l.axis === 'x' ? t : l.coord + off * side
-        const z = l.axis === 'x' ? l.coord + off * side : t
-        if (waterDistance(x, z) < 14) continue
-        if (isExcluded(x, z)) continue
-        vehicles.push({
-          x, z,
-          rot: l.axis === 'x' ? 0 : Math.PI / 2,
-          kind: rng.chance(0.85) ? 'car' : 'van',
-          color: rng.pick(CAR_COLORS),
-          parked: true,
-          y: 0,
-        })
-      }
-    }
   }
-  roadLines.forEach(placeVehiclesOnLine)
+  roadLines.forEach((l, i) => placeVehiclesOnLine(l, i))
+
+  // parked cars populate generated parking stalls
+  for (const st of parkingStalls) {
+    if (!rng.chance(0.42)) continue
+    const kind: Vehicle['kind'] = rng.chance(0.86) ? 'car' : rng.chance(0.5) ? 'taxi' : 'motorcycle'
+    vehicles.push({ x: st.x, z: st.z, rot: st.rot, kind, color: rng.pick(COLORS_BY_KIND[kind]), parked: true, y: 0 })
+  }
 
   // highway traffic (on the elevated deck)
   for (const hw of highways) {
@@ -699,11 +811,14 @@ export function buildCityModel(): CityModel {
       const lane = 4 + rng.float(0, 6) * side
       const x = vertical ? coord + lane : t
       const z = vertical ? t : coord + lane
+      const hk: Vehicle['kind'] = rng.chance(0.82) ? 'car' : rng.chance(0.6) ? 'bus' : 'truck'
+      // east side travels south (-Z), west side north (+Z); north side east (+X), south side west (-X)
+      const rot = vertical ? (side > 0 ? Math.PI / 2 : -Math.PI / 2) : side > 0 ? 0 : Math.PI
       vehicles.push({
         x, z,
-        rot: vertical ? (side > 0 ? Math.PI / 2 : -Math.PI / 2) : side > 0 ? 0 : Math.PI,
-        kind: rng.chance(0.82) ? 'car' : rng.chance(0.6) ? 'bus' : 'truck',
-        color: rng.pick(CAR_COLORS),
+        rot,
+        kind: hk,
+        color: rng.pick(COLORS_BY_KIND[hk]),
         parked: false,
         y: 9.1,
       })
@@ -741,23 +856,142 @@ export function buildCityModel(): CityModel {
   }
 
   // ---- pedestrians ---------------------------------------------------------
+  const ROLE_BY_DISTRICT: Record<string, Person['role']> = {
+    financial: 'business', commercial: 'retail', government: 'office', healthcare: 'medical',
+    education: 'student', industrial: 'work', entertainment: 'casual', transport: 'casual',
+    technology: 'office', residential: 'casual',
+  }
+  const roleFor = (id?: DistrictId): Person['role'] => {
+    if (id === 'industrial' && rng.chance(0.45)) return 'construction'
+    if (id === 'residential' && rng.chance(0.18)) return 'sport'
+    if (id === 'commercial' && rng.chance(0.15)) return 'security'
+    if (id === 'transport' && rng.chance(0.2)) return 'work'
+    return ROLE_BY_DISTRICT[id ?? 'residential'] ?? 'casual'
+  }
+  const yawToward = (fx: number, fz: number, tx: number, tz: number) => Math.atan2(-(tz - fz), tx - fx)
+  const walkPath = (p: Person, dx: number, dz: number, len: number) => {
+    const hx = (dx * len) / 2
+    const hz = (dz * len) / 2
+    p.ax = p.x - hx; p.az = p.z - hz
+    p.bx = p.x + hx; p.bz = p.z + hz
+    p.speed = rng.float(1.1, 1.7)
+    p.rot = yawToward(p.x, p.z, p.bx, p.bz)
+  }
+
+  // sidewalks along major avenues
   for (const l of roadLines) {
     if (!l.major) continue
     const half = 16
-    for (let t = l.from + 8; t < l.to - 8; t += rng.float(9, 26)) {
-      if (rng.chance(0.4)) continue
+    for (let t = l.from + 10; t < l.to - 10; t += rng.float(17, 36)) {
+      if (rng.chance(0.3)) continue
       const side = rng.chance(0.5) ? 1 : -1
-      const x = l.axis === 'x' ? t : l.coord + (half + 1.6) * side
-      const z = l.axis === 'x' ? l.coord + (half + 1.6) * side : t
-      if (waterDistance(x, z) < 16) continue
-      people.push({ x, z, rot: rng.float(0, Math.PI * 2) })
+      const off = side * (half + rng.float(1.1, 3.1))
+      const x = l.axis === 'x' ? t : l.coord + off
+      const z = l.axis === 'x' ? l.coord + off : t
+      if (waterDistance(x, z) < 18) continue
+      const d = districtAt(x, z)
+      const modeRoll = rng.float(0, 1)
+      const mode: Person['mode'] = modeRoll < 0.5 ? 'walk' : modeRoll < 0.7 ? 'idle' : modeRoll < 0.86 ? 'phone' : 'talk'
+      const p: Person = { x, z, rot: rng.float(0, Math.PI * 2), mode, role: roleFor(d?.id), seed: rng.float(0, 6.28), districtId: d?.id }
+      if (mode === 'walk') {
+        const along = l.axis === 'x'
+        walkPath(p, along ? (rng.chance(0.5) ? 1 : -1) : 0, along ? 0 : (rng.chance(0.5) ? 1 : -1), rng.float(24, 80))
+      } else if (mode === 'talk') {
+        p.rot = rng.chance(0.5) ? 0 : Math.PI
+      }
+      people.push(p)
     }
   }
-  // people in parks
+
+  // pedestrian crossings + corner waiting at major junctions
+  intersections.forEach((it, idx) => {
+    if (idx % 2 === 0) {
+      for (const dir of [-1, 1] as const) {
+        if (!rng.chance(0.75)) continue
+        const bx = it.x + dir * 22 + rng.float(-3, 3)
+        const p: Person = {
+          x: bx, z: it.z - 15, rot: -Math.PI / 2, mode: 'cross', role: roleFor(districtAt(bx, it.z)?.id),
+          seed: rng.float(0, 6.28), ax: bx, az: it.z - 15, bx: bx, bz: it.z + 15, speed: rng.float(1.2, 1.6),
+        }
+        people.push(p)
+      }
+      // waiting at corners
+      for (const [ox, oz] of [[-19, -19], [19, 19]] as const) {
+        if (!rng.chance(0.6)) continue
+        people.push({
+          x: it.x + ox, z: it.z + oz, rot: yawToward(it.x + ox, it.z + oz, it.x, it.z),
+          mode: rng.chance(0.4) ? 'phone' : 'idle', role: roleFor(districtAt(it.x + ox, it.z + oz)?.id),
+          seed: rng.float(0, 6.28),
+        })
+      }
+    }
+  })
+
+  // shopfront clusters — people outside retail / food / leisure frontages
+  const SHOP_CATS = new Set(['Retail Store', 'Shopping Centre', 'Restaurant', 'Hotel', 'Entertainment Venue', 'Kiosk'])
+  for (const b of buildings) {
+    if (!SHOP_CATS.has(b.category)) continue
+    if (!rng.chance(0.55)) continue
+    const n = 1 + Math.floor(rng.float(0, 3.4))
+    for (let i = 0; i < n; i++) {
+      const side = Math.floor(rng.float(0, 4))
+      const out = 2.6
+      const px = side === 0 ? b.x + b.w / 2 + out : side === 1 ? b.x - b.w / 2 - out : b.x + rng.float(-b.w / 3, b.w / 3)
+      const pz = side === 2 ? b.z + b.d / 2 + out : side === 3 ? b.z - b.d / 2 - out : b.z + rng.float(-b.d / 3, b.d / 3)
+      if (waterDistance(px, pz) < 14) continue
+      const nx = side === 0 ? 1 : side === 1 ? -1 : 0
+      const nz = side === 2 ? 1 : side === 3 ? -1 : 0
+      const modeRoll = rng.float(0, 1)
+      const mode: Person['mode'] = modeRoll < 0.4 ? 'idle' : modeRoll < 0.7 ? 'talk' : modeRoll < 0.9 ? 'phone' : 'enter'
+      const p: Person = { x: px, z: pz, rot: yawToward(px, pz, px - nx, pz - nz), mode, role: roleFor(b.districtId), seed: rng.float(0, 6.28), districtId: b.districtId }
+      if (mode === 'enter') walkPath(p, -nx, -nz, rng.float(5, 9))
+      people.push(p)
+    }
+  }
+
+  // park life: benches with sitters, strolling and chatting pairs
   for (const p of parks) {
-    const n = Math.floor(((p.rect.x1 - p.rect.x0) * (p.rect.z1 - p.rect.z0)) / 900)
-    for (let i = 0; i < Math.min(n, 40); i++) {
-      people.push({ x: rng.float(p.rect.x0, p.rect.x1), z: rng.float(p.rect.z0, p.rect.z1), rot: rng.float(0, Math.PI * 2) })
+    const n = Math.min(9, Math.max(3, Math.floor(((p.rect.x1 - p.rect.x0) * (p.rect.z1 - p.rect.z0)) / 2600)))
+    for (let i = 0; i < n; i++) {
+      const roll = rng.float(0, 1)
+      const x = rng.float(p.rect.x0 + 4, p.rect.x1 - 4)
+      const z = rng.float(p.rect.z0 + 4, p.rect.z1 - 4)
+      if (roll < 0.3 && benches.length > 0) {
+        // sit on a bench that belongs to this park
+        const mine = benches.filter((bn) => bn.x >= p.rect.x0 && bn.x <= p.rect.x1 && bn.z >= p.rect.z0 && bn.z <= p.rect.z1)
+        if (mine.length > 0) {
+          const bn = mine[Math.floor(rng.float(0, mine.length - 0.01))]
+          people.push({ x: bn.x, z: bn.z, rot: bn.rot, mode: 'sit', role: roleFor(districtAt(x, z)?.id), seed: rng.float(0, 6.28) })
+          continue
+        }
+      }
+      if (roll < 0.55) {
+        const ax = rng.float(-1, 1), az = rng.float(-1, 1)
+        const len = rng.float(14, 40)
+        const p2: Person = { x, z, rot: 0, mode: 'walk', role: roleFor(districtAt(x, z)?.id), seed: rng.float(0, 6.28) }
+        walkPath(p2, ax, az, len)
+        people.push(p2)
+      } else if (roll < 0.8) {
+        people.push({ x, z, rot: rng.float(0, 6.28), mode: 'idle', role: roleFor(districtAt(x, z)?.id), seed: rng.float(0, 6.28) })
+      } else {
+        const r = rng.float(0, 6.28)
+        const a: Person = { x, z, rot: r, mode: 'talk', role: roleFor(districtAt(x, z)?.id), seed: rng.float(0, 6.28) }
+        people.push(a)
+        people.push({ x: x + Math.cos(r) * 1.3, z: z - Math.sin(r) * 1.3, rot: r + Math.PI, mode: 'talk', role: roleFor(districtAt(x, z)?.id), seed: rng.float(0, 6.28) })
+      }
+    }
+  }
+
+  // bus-stop waiting passengers
+  for (const bs of busStops) {
+    const n = 1 + Math.floor(rng.float(0, 2.6))
+    for (let i = 0; i < n; i++) {
+      people.push({
+        x: bs.x + rng.float(-3, 3), z: bs.z + rng.float(-3, 3),
+        rot: bs.rot + rng.float(-0.4, 0.4),
+        mode: rng.chance(0.5) ? 'phone' : 'idle',
+        role: roleFor(districtAt(bs.x, bs.z)?.id), seed: rng.float(0, 6.28),
+      })
     }
   }
 
@@ -778,7 +1012,7 @@ export function buildCityModel(): CityModel {
         vehicles.push({
           x: x0 + dx / 2 + nx * off,
           z: z0 + dz / 2 + nz * off,
-          rot: off > 0 ? segRot : segRot + Math.PI,
+          rot: yawFor(off > 0 ? dx : -dx, off > 0 ? dz : -dz),
           kind: rng.chance(0.85) ? 'car' : 'van',
           color: rng.pick(CAR_COLORS),
           parked: false,
@@ -791,9 +1025,13 @@ export function buildCityModel(): CityModel {
         streetlights.push({ x: x0 + nx * off, z: z0 + nz * off, rot: segRot + Math.PI / 2 })
       }
       // pedestrians
-      if (rng.chance(0.6)) {
+      if (rng.chance(0.65)) {
         const off = 10.4 * (rng.chance(0.5) ? 1 : -1)
-        people.push({ x: x0 + dx / 2 + nx * off, z: z0 + dz / 2 + nz * off, rot: rng.float(0, Math.PI * 2) })
+        const px = x0 + dx / 2 + nx * off
+        const pz = z0 + dz / 2 + nz * off
+        const bp: Person = { x: px, z: pz, rot: rng.float(0, Math.PI * 2), mode: rng.chance(0.55) ? 'walk' : 'idle', role: roleFor(districtAt(px, pz)?.id), seed: rng.float(0, 6.28) }
+        if (bp.mode === 'walk') walkPath(bp, dx / len, dz / len, rng.float(20, 60))
+        people.push(bp)
       }
     }
   }
@@ -939,6 +1177,6 @@ export function buildCityModel(): CityModel {
     searchIndex,
     registry,
     // extras consumed by renderers (kept on the model for a single source of truth)
-    ...({ bankRoads, quayRoad, roundabout, debugSkips: skips } as object),
+    ...({ bankRoads, quayRoad, roundabout, debugSkips: skips, intersections, busStops, benches, signs, parkingStalls } as object),
   } as CityModel
 }

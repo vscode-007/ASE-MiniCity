@@ -110,14 +110,18 @@ export interface Park {
   kind: 'park' | 'plaza' | 'green'
 }
 
+export type VehicleKind = 'car' | 'taxi' | 'bus' | 'minibus' | 'van' | 'truck' | 'motorcycle' | 'emergency'
+
 export interface Vehicle {
   x: number
   z: number
   y: number
   rot: number
-  kind: 'car' | 'bus' | 'truck' | 'van'
+  kind: VehicleKind
   color: string
   parked: boolean
+  /** demo traffic: travels along its road line (visual only, Phase II takes over) */
+  demo?: { lineIdx: number; dir: 1 | -1; speed: number; t: number }
 }
 
 export interface Boat {
@@ -133,10 +137,26 @@ export interface Streetlight {
   rot: number
 }
 
+export type PersonMode = 'walk' | 'idle' | 'talk' | 'phone' | 'sit' | 'cross' | 'enter'
+export type PersonRole =
+  | 'business' | 'office' | 'casual' | 'student' | 'work'
+  | 'construction' | 'medical' | 'security' | 'retail' | 'sport'
+
 export interface Person {
   x: number
   z: number
   rot: number
+  mode: PersonMode
+  role: PersonRole
+  /** ping-pong walk path endpoints (walk / cross / enter) */
+  ax?: number
+  az?: number
+  bx?: number
+  bz?: number
+  speed?: number
+  districtId?: DistrictId
+  /** animation seed for variety */
+  seed?: number
 }
 
 export interface Landmark {
@@ -199,4 +219,10 @@ export interface CityModel {
   bankRoads: Polyline[]
   quayRoad: Polyline
   roundabout: { x: number; z: number; r: number }
+  /** major × major junction coordinates — traffic signals, crossings */
+  intersections: { x: number; z: number }[]
+  busStops: { x: number; z: number; rot: number }[]
+  benches: { x: number; z: number; rot: number }[]
+  signs: { x: number; z: number; rot: number; kind: 'speed' | 'cross' | 'street' }[]
+  parkingStalls: { x: number; z: number; rot: number }[]
 }

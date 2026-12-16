@@ -5,6 +5,55 @@ import { CITY } from '../data/city'
 
 /** Camera focus helpers shared by sidebar, search, registry and dock. */
 
+/** Snap a point to the nearest generated road centre line; used by Street mode. */
+export function nearestStreet(x: number, z: number): {
+  px: number
+  pz: number
+  dirX: number
+  dirZ: number
+  major: boolean
+} {
+  let best = { px: x, pz: z, dirX: 1, dirZ: 0, major: false }
+  let bestD = Infinity
+  for (const l of CITY.roadLines) {
+    const along = l.axis === 'x'
+    // clamp point to segment [from, to]
+    const c = along ? z : x
+    const t = Math.max(l.from, Math.min(l.to, along ? x : z))
+    const cx = along ? t : l.coord
+    const cz = along ? l.coord : t
+    const d = Math.hypot(x - cx, z - cz)
+    if (d < bestD) {
+      bestD = d
+      best = {
+        px: cx,
+        pz: cz,
+        dirX: along ? 1 : 0,
+        dirZ: along ? 0 : 1,
+        major: l.major,
+      }
+      void c
+    }
+  }
+  return best
+}
+
+/** Camera goal for standing on a sidewalk looking down a street. */
+export function streetGoalAt(x: number, z: number): {
+  pos: [number, number, number]
+  target: [number, number, number]
+} {
+  const s = nearestStreet(x, z)
+  // sidewalk offset: stand on the +normal side, look 34 m down the street
+  const nx = -s.dirZ
+  const nz = s.dirX
+  const off = s.major ? 18.5 : 9.5
+  return {
+    pos: [s.px + nx * off + s.dirX * -6, 5.2, s.pz + nz * off + s.dirZ * -6],
+    target: [s.px + s.dirX * 34, 2.4, s.pz + s.dirZ * 34],
+  }
+}
+
 export function focusOverview() {
   const s = useCityStore.getState()
   s.setCameraMode('overview')

@@ -11,15 +11,70 @@ import type { CityModel } from '../data/types'
 // ---------------------------------------------------------------------------
 
 const C = {
-  asphalt: new THREE.Color('#2e3439'),
-  highway: new THREE.Color('#353b40'),
-  sidewalk: new THREE.Color('#8f969b'),
+  asphalt: new THREE.Color('#1d2126'),
+  highway: new THREE.Color('#2a2f34'),
+  sidewalk: new THREE.Color('#969da2'),
   median: new THREE.Color('#6f9a55'),
-  marking: new THREE.Color('#ececeb'),
-  yellow: new THREE.Color('#d8b84a'),
+  marking: new THREE.Color('#f4f4f2'),
+  yellow: new THREE.Color('#e6c34a'),
   concrete: new THREE.Color('#878e94'),
   barrier: new THREE.Color('#b6bcc0'),
   pier: new THREE.Color('#767d83'),
+}
+
+// ---- procedural surfaces ---------------------------------------------------
+let _asphaltTex: THREE.CanvasTexture | null = null
+function asphaltTexture(): THREE.CanvasTexture {
+  if (_asphaltTex) return _asphaltTex
+  const c = document.createElement('canvas')
+  c.width = c.height = 256
+  const g = c.getContext('2d')!
+  g.fillStyle = '#e6e6e6'
+  g.fillRect(0, 0, 256, 256)
+  for (let i = 0; i < 5200; i++) {
+    const v = 165 + Math.floor(Math.random() * 75)
+    g.fillStyle = `rgb(${v},${v},${v})`
+    g.fillRect(Math.random() * 256, Math.random() * 256, 1.6, 1.6)
+  }
+  for (let i = 0; i < 26; i++) {
+    const v = 205 + Math.floor(Math.random() * 30)
+    g.fillStyle = `rgba(${v},${v},${v},0.35)`
+    g.beginPath()
+    g.arc(Math.random() * 256, Math.random() * 256, 6 + Math.random() * 22, 0, Math.PI * 2)
+    g.fill()
+  }
+  const tex = new THREE.CanvasTexture(c)
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+  tex.anisotropy = 4
+  _asphaltTex = tex
+  return tex
+}
+
+let _pavingTex: THREE.CanvasTexture | null = null
+function pavingTexture(): THREE.CanvasTexture {
+  if (_pavingTex) return _pavingTex
+  const c = document.createElement('canvas')
+  c.width = c.height = 128
+  const g = c.getContext('2d')!
+  g.fillStyle = '#e8e8e8'
+  g.fillRect(0, 0, 128, 128)
+  for (let i = 0; i < 900; i++) {
+    const v = 200 + Math.floor(Math.random() * 45)
+    g.fillStyle = `rgba(${v},${v},${v},0.5)`
+    g.fillRect(Math.random() * 128, Math.random() * 128, 2, 2)
+  }
+  g.strokeStyle = '#b9b9b9'
+  g.lineWidth = 2
+  g.strokeRect(0, 0, 128, 128)
+  g.beginPath()
+  g.moveTo(64, 0); g.lineTo(64, 128)
+  g.moveTo(0, 64); g.lineTo(128, 64)
+  g.stroke()
+  const tex = new THREE.CanvasTexture(c)
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping
+  tex.anisotropy = 4
+  _pavingTex = tex
+  return tex
 }
 
 interface RoadGeometry {
@@ -62,16 +117,77 @@ function buildRoads(model: CityModel): RoadGeometry {
       if (l.axis === 'x') mark.planeXZ(x, z, 7, 0.45, 0.19, C.marking)
       else mark.planeXZ(x, z, 0.45, 7, 0.19, C.marking)
     }
-    // continuous edge lines on avenues
+    // continuous edge lines (all road categories)
+    const len = l.to - l.from
+    const mid = (l.from + l.to) / 2
+    for (const side of [-1, 1]) {
+      const off = (half - 1.1) * side
+      if (l.axis === 'x') mark.planeXZ(mid, l.coord + off, len, 0.32, 0.19, C.marking)
+      else mark.planeXZ(l.coord + off, mid, 0.32, len, 0.19, C.marking)
+    }
     if (l.major) {
-      for (const side of [-1, 1]) {
-        const off = (half - 1.4) * side
-        const len = l.to - l.from
-        const mid = (l.from + l.to) / 2
-        if (l.axis === 'x') mark.planeXZ(mid, l.coord + off, len, 0.35, 0.19, C.marking)
-        else mark.planeXZ(l.coord + off, mid, 0.35, len, 0.19, C.marking)
+      // lane separators beyond the green median
+      for (const off of [-11.6, -6.6, 6.6, 11.6]) {
+        for (let t = l.from + 8; t < l.to - 8; t += 16) {
+          const x = l.axis === 'x' ? t : l.coord + off
+          const z = l.axis === 'x' ? l.coord + off : t
+          if (isWater(x, z, 4)) continue
+          if (l.axis === 'x') mark.planeXZ(x, z, 8, 0.3, 0.19, C.marking)
+          else mark.planeXZ(x, z, 0.3, 8, 0.19, C.marking)
+        }
       }
     }
+  }
+
+  // ---- stop lines + lane arrows at major junctions -------------------------
+  for (const it of model.intersections) {
+    for (const [dx, dz] of [[-1, 0], [1, 0], [0, -1], [0, 1]] as const) {
+      const tdx = -dx
+      const tdz = -dz
+      const yaw = Math.atan2(-tdz, tdx)
+      const stopX = it.x + dx * 27
+      const stopZ = it.z + dz * 27
+      const rx = -tdz
+      const rz = tdx
+      if (Math.abs(dx) === 1) {
+        mark.planeXZ(stopX, stopZ + rz * 7.5, 1.0, 15, 0.2, C.marking)
+      } else {
+        mark.planeXZ(stopX + rx * 7.5, stopZ, 15, 1.0, 0.2, C.marking)
+      }
+      const ax = it.x + dx * 42
+      const az = it.z + dz * 42
+      mark.arrowXZ(ax + rx * 4.5, az + rz * 4.5, yaw, 6.4, C.marking, 0.2)
+      mark.arrowXZ(ax + rx * 10.5, az + rz * 10.5, yaw, 6.4, C.marking, 0.2)
+    }
+  }
+
+  // ---- zebra crossings beside minor streets --------------------------------
+  const majorsL = model.roadLines.filter((l) => l.major)
+  const minorsL = model.roadLines.filter((l) => !l.major)
+  for (const maj of majorsL) {
+    for (const min of minorsL) {
+      if (maj.axis === min.axis) continue
+      const ew = maj.axis === 'x' ? maj : min
+      const ns = maj.axis === 'x' ? min : maj
+      if (ns.coord < ew.from + 40 || ns.coord > ew.to - 40) continue
+      if (ew.coord < ns.from || ew.coord > ns.to) continue
+      const jx = ns.coord
+      const jz = ew.coord
+      if (waterDistance(jx, jz) < 60) continue
+      if (majorsL.some((L) => L.axis === 'z' && Math.abs(L.coord - jx) < 1)) continue
+      for (const side of [-1, 1] as const) {
+        const bz = jz + side * 21
+        for (let k = 0; k < 6; k++) {
+          mark.planeXZ(jx, bz + k * 2.3 * side, 13.5, 1.2, 0.2, C.marking)
+        }
+      }
+    }
+  }
+
+  // ---- parking bay ticks ---------------------------------------------------
+  for (const st of model.parkingStalls) {
+    if (st.rot === 0) mark.planeXZ(st.x, st.z, 0.26, 5.4, 0.19, C.marking)
+    else mark.planeXZ(st.x, st.z, 5.4, 0.26, 0.19, C.marking)
   }
 
   // ---- crosswalks at major intersections -----------------------------------
@@ -240,7 +356,28 @@ export function RoadNetworkRenderer({ model }: { model: CityModel }) {
     return { tops, walls, rails, piers: pierGeo.build() }
   }, [model])
 
-  const asphaltMat = useMemo(() => new THREE.MeshStandardMaterial({ color: '#ffffff', vertexColors: true, roughness: 0.95, metalness: 0.02 }), [])
+  const asphaltMat = useMemo(
+    () =>
+      new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        map: asphaltTexture(),
+        vertexColors: true,
+        roughness: 0.94,
+        metalness: 0.02,
+      }),
+    [],
+  )
+  const walkMat = useMemo(
+    () =>
+      new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        map: pavingTexture(),
+        vertexColors: true,
+        roughness: 0.9,
+        metalness: 0.02,
+      }),
+    [],
+  )
   const plainMat = useMemo(() => new THREE.MeshStandardMaterial({ color: '#ffffff', vertexColors: true, roughness: 0.85, metalness: 0.03 }), [])
   const markMat = useMemo(() => new THREE.MeshStandardMaterial({ color: '#ffffff', vertexColors: true, roughness: 0.7 }), [])
 
@@ -249,7 +386,7 @@ export function RoadNetworkRenderer({ model }: { model: CityModel }) {
   return (
     <group>
       <mesh geometry={built.asphalt} material={asphaltMat} receiveShadow />
-      <mesh geometry={built.walk} material={plainMat} castShadow receiveShadow />
+      <mesh geometry={built.walk} material={walkMat} castShadow receiveShadow />
       <mesh geometry={built.mark} material={markMat} receiveShadow />
       <mesh geometry={built.bridge} material={plainMat} castShadow receiveShadow />
       <mesh geometry={built.highway} material={plainMat} castShadow receiveShadow />
@@ -259,7 +396,7 @@ export function RoadNetworkRenderer({ model }: { model: CityModel }) {
         <mesh key={`bank-${i}`} geometry={g} material={asphaltMat} receiveShadow />
       ))}
       {built.bankWalks.map((g, i) => (
-        <mesh key={`bankw-${i}`} geometry={g} material={plainMat} receiveShadow />
+        <mesh key={`bankw-${i}`} geometry={g} material={walkMat} receiveShadow />
       ))}
       <mesh geometry={built.bankMarkGeo} material={plainMat} receiveShadow />
 

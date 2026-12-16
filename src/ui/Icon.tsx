@@ -4,7 +4,7 @@ type IconName =
   | 'search' | 'home' | 'book' | 'settings' | 'chevronDown' | 'chevronLeft' | 'chevronRight'
   | 'plus' | 'minus' | 'tag' | 'bounds' | 'users' | 'live' | 'sun' | 'moon'
   | 'camera' | 'reset' | 'globe' | 'grid' | 'road' | 'bulb' | 'sliders'
-  | 'close' | 'district' | 'spark' | 'evening'
+  | 'close' | 'district' | 'spark' | 'evening' | 'car'
   | 'd-home' | 'd-civic' | 'd-chip' | 'd-shop' | 'd-tower' | 'd-cross'
   | 'd-book' | 'd-star' | 'd-transit' | 'd-factory'
 
@@ -35,6 +35,7 @@ const PATHS: Record<IconName, string> = {
   close: 'M6 6l12 12M18 6 6 18',
   district: 'M12 3 3 8v13h18V8l-9-5Zm0 0v18M3 13h18',
   spark: 'm12 3 2.2 6.8H21l-5.6 4 2.2 6.8L12 16.6 6.4 20.6l2.2-6.8L3 9.8h6.8L12 3Z',
+  car: 'M5 11l1.5-4.2A2 2 0 0 1 8.4 5.5h7.2a2 2 0 0 1 1.9 1.3L19 11m-14 0h14m-14 0v5h2.2m11.8-5v5h-2.2M5 16h14a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 16Zm3-2.2h.01M16 13.8h.01',
   // district glyphs
   'd-home': 'M4 11 12 4l8 7v9H4v-9Zm5 9v-6h6v6',
   'd-civic': 'M3 20h18M5 20v-8m4 8v-8m6 8v-8m4 8v-8M3 10 12 4l9 6H3Z',
