@@ -18,6 +18,7 @@ import { LandmarksLayer } from './three/LandmarksLayer'
 import { DistrictLayer } from './three/DistrictLayer'
 import { CameraController } from './three/CameraController'
 import { TopBar } from './ui/TopBar'
+import { startSimClient } from './sim/simClient'
 import { CityExplorer } from './ui/CityExplorer'
 import { BottomDock } from './ui/BottomDock'
 import { SideColumn } from './ui/SideColumn'
@@ -57,6 +58,12 @@ export default function App() {
     if (import.meta.env.DEV) {
       ;(window as unknown as Record<string, unknown>).__mc = { store: useCityStore, city: CITY }
     }
+  }, [])
+
+  // connect to the autonomous simulation server (Phase 2) — the renderer
+  // only reads world state; the simulation itself never depends on this app
+  useEffect(() => {
+    startSimClient()
   }, [])
 
   return (

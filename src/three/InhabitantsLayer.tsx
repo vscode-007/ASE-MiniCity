@@ -5,6 +5,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { useCityStore } from '../store/useCityStore'
 import type { CityModel, Person, PersonRole } from '../data/types'
 import { crossFeed, pedWalk, vehFeed } from './signalTiming'
+import { getSimPositions } from '../sim/simClient'
 
 // ---------------------------------------------------------------------------
 // InhabitantsLayer — populated streets from the first frame.
@@ -162,6 +163,10 @@ interface Runtime {
   towardB: boolean
   /** crossing pedestrian held at the kerb or pausing for traffic */
   held: boolean
+  /** render scale (1 visible, 0 indoors/hidden) — eased toward target */
+  scaleK: number
+  /** sim-driven: currently on a zebra crossing (for VehicleLayer yield feed) */
+  onCrossingSim: boolean
 }
 
 /**
@@ -283,7 +288,7 @@ function posePerson(rt: Runtime, t: number, out: Record<PartName, THREE.Matrix4[
   const sw = 0.94 + ((rt.seed * 13.7) % 1) * 0.14
   const sh = 0.93 + ((rt.seed * 7.3) % 1) * 0.16
   _q.setFromAxisAngle(_Y, rt.rot)
-  root.compose(_v.set(rt.x, bob, rt.z), _q, _s.set(sw, sh, sw))
+  root.compose(_v.set(rt.x, bob, rt.z), _q, _s.set(sw * rt.scaleK, sh * rt.scaleK, sw * rt.scaleK))
 
   // legs (pivot chain: hip → knee → ankle)
   for (const side of [-1, 1] as const) {
@@ -420,6 +425,8 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
       dist: (i % 7) * 0.4,
       towardB: true,
       held: false,
+      scaleK: 1,
+      onCrossingSim: false,
     }))
 
     // accessory slot maps
@@ -500,10 +507,36 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
     const camPos = camera.position
     const frame = frameRef.current
 
+    // Phase 2: positions/poses come from the autonomous simulation core when
+    // connected; the legacy client-side walkers remain as a fallback.
+    const simP = getSimPositions()
+    const simActive = simP !== null && simP.length === built.n * 6
     for (let i = 0; i < built.n; i++) {
       const rt = built.rt[i]
-      // advance walkers along their ping-pong path
-      if (rt.mode === 'walk' || rt.mode === 'cross' || rt.mode === 'enter') {
+      if (simActive && simP) {
+        const b6 = i * 6
+        const tx = simP[b6]
+        const tz = simP[b6 + 1]
+        const th = simP[b6 + 2]
+        const pose = simP[b6 + 3]
+        const vis = simP[b6 + 4]
+        const onX = simP[b6 + 5]
+        const k = 1 - Math.exp(-7 * dt)
+        const px = rt.x
+        const pz = rt.z
+        rt.x += (tx - rt.x) * k
+        rt.z += (tz - rt.z) * k
+        rt.dist += Math.hypot(rt.x - px, rt.z - pz)
+        let dth = th - rt.rot
+        while (dth > Math.PI) dth -= Math.PI * 2
+        while (dth < -Math.PI) dth += Math.PI * 2
+        rt.rot += dth * Math.min(1, 6 * dt)
+        rt.mode = pose === 0 ? 'walk' : pose === 2 ? 'talk' : pose === 3 ? 'sit' : 'idle'
+        rt.held = pose === 1
+        rt.onCrossingSim = onX > 0.5
+        rt.scaleK += ((vis > 0.5 ? 1 : 0) - rt.scaleK) * Math.min(1, 8 * dt)
+      } else if (rt.mode === 'walk' || rt.mode === 'cross' || rt.mode === 'enter') {
+        // legacy ping-pong walkers — used only when the sim server is down
         const tx = rt.towardB ? rt.bx : rt.ax
         const tz = rt.towardB ? rt.bz : rt.az
         const dx = tx - rt.x
@@ -566,16 +599,33 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
     }
 
     // publish live crossing-pedestrian positions for VehicleLayer yielding
-    if (crossFeed.x.length !== built.crossIdx.length) {
-      crossFeed.x = new Float32Array(built.crossIdx.length)
-      crossFeed.z = new Float32Array(built.crossIdx.length)
+    if (simActive) {
+      if (crossFeed.x.length !== built.n) {
+        crossFeed.x = new Float32Array(built.n)
+        crossFeed.z = new Float32Array(built.n)
+      }
+      let m = 0
+      for (let i = 0; i < built.n; i++) {
+        const rp = built.rt[i]
+        if (rp.onCrossingSim && rp.scaleK > 0.4) {
+          crossFeed.x[m] = rp.x
+          crossFeed.z[m] = rp.z
+          m++
+        }
+      }
+      crossFeed.n = m
+    } else {
+      if (crossFeed.x.length !== built.crossIdx.length) {
+        crossFeed.x = new Float32Array(built.crossIdx.length)
+        crossFeed.z = new Float32Array(built.crossIdx.length)
+      }
+      for (let k = 0; k < built.crossIdx.length; k++) {
+        const rp = built.rt[built.crossIdx[k]]
+        crossFeed.x[k] = rp.x
+        crossFeed.z[k] = rp.z
+      }
+      crossFeed.n = built.crossIdx.length
     }
-    for (let k = 0; k < built.crossIdx.length; k++) {
-      const rp = built.rt[built.crossIdx[k]]
-      crossFeed.x[k] = rp.x
-      crossFeed.z[k] = rp.z
-    }
-    crossFeed.n = built.crossIdx.length
     crossFeed.t = t
 
     // write matrices (posePerson already filled scratch arrays)
@@ -603,6 +653,26 @@ export function InhabitantsLayer({ model }: { model: CityModel }) {
     for (const [pi, s] of built.capSlot) capArr[s].copy(scratch.head[pi])
     built.meshes.cap.instanceMatrix.needsUpdate = true
   })
+
+  // dev/verification hook: rendered-resident state (Phase 2 §19 acceptance)
+  useEffect(() => {
+    const w = window as unknown as { __mc?: Record<string, unknown> }
+    w.__mc = w.__mc ?? {}
+    w.__mc.inhabitantState = () => {
+      let hidden = 0
+      let moving = 0
+      let checksum = 0
+      for (const rt of built.rt) {
+        if (rt.scaleK < 0.5) hidden++
+        if (rt.mode === 'walk') moving++
+        checksum += rt.x * 0.001 + rt.z * 0.002
+      }
+      return { n: built.n, hidden, moving, checksum: Math.round(checksum * 1000) / 1000 }
+    }
+    return () => {
+      if (w.__mc) delete w.__mc.inhabitantState
+    }
+  }, [built])
 
   // colours set once + initial pose so the population is correct on frame 1
   useMemo(() => {

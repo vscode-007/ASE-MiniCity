@@ -7,6 +7,7 @@
 import type { CityModel } from '../../src/data/types'
 import { createClock, type ClockState } from './clock'
 import type { SimEvent } from './bus'
+import type { Resident, Transaction } from './residents/types'
 
 export interface WeatherState {
   condition: 'clear' | 'cloudy' | 'rain' | 'heavy-rain' | 'storm' | 'fog' | 'wind'
@@ -29,11 +30,11 @@ export interface WorldData {
   clock: ClockState
   weather: WeatherState
   stats: WorldStats
-  // populated by later milestones:
-  residents: unknown[]
+  // populated by milestones:
+  residents: Resident[]
   businesses: unknown[]
   vehicles: unknown[]
-  transactions: unknown[]
+  transactions: Transaction[]
   markets: unknown[]
 }
 

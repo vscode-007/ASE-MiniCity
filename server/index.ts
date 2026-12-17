@@ -10,6 +10,7 @@ import { SimLoop } from './sim/scheduler'
 import { createWorldData, type World } from './sim/world'
 import { simDate, dayPhase } from './sim/clock'
 import { timeMarksSystem } from './sim/systems/timeMarks'
+import { createResidentSystems } from './sim/residents/system'
 import { createApi } from './api'
 
 const PORT = Number(process.env.MERIDIAN_PORT ?? 4180)
@@ -64,11 +65,15 @@ const saveSnapshot = (): void => {
 }
 
 // ---- systems + loop ----
-const systems = [timeMarksSystem]
-const loop = new SimLoop(world, bus, systems, { snapshotEveryRealMs: 10_000, onSnapshot: saveSnapshot })
+const residentSystems = createResidentSystems(city, world, bus)
+const systems = [timeMarksSystem, ...residentSystems.systems]
+const loop = new SimLoop(world, bus, systems, { snapshotEveryRealMs: 15_000, onSnapshot: saveSnapshot })
 
 // ---- HTTP API ----
-const api = createApi({ world, db, loop, bus, systems, startedWall, onSnapshot: saveSnapshot })
+const api = createApi({
+  world, db, loop, bus, systems, startedWall, onSnapshot: saveSnapshot,
+  residentRuntime: residentSystems.runtime,
+})
 api.listen(PORT, '0.0.0.0', () => {
   console.log(`[meridian] API listening on http://0.0.0.0:${PORT}`)
 })

@@ -12,6 +12,9 @@ import type { SimLoop, SimSystem } from './sim/scheduler'
 import { clampSpeed, simDate, dayPhase, SPEED_PRESETS } from './sim/clock'
 import type { EventBus } from './sim/bus'
 import { bumpRev } from './sim/world'
+import type { ResidentRuntime } from './sim/residents/system'
+import { residentSummary } from './sim/residents/system'
+import type { Resident, Transaction } from './sim/residents/types'
 
 export interface ApiDeps {
   world: World
@@ -21,6 +24,7 @@ export interface ApiDeps {
   systems: SimSystem[]
   startedWall: number
   onSnapshot: () => void
+  residentRuntime?: ResidentRuntime
 }
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
@@ -102,6 +106,157 @@ export function createApi(deps: ApiDeps): http.Server {
         const afterSeq = Number(url.searchParams.get('after') ?? 0)
         const category = url.searchParams.get('category') ?? undefined
         json(res, 200, { events: db.listEvents({ afterSeq, limit, category }), maxSeq: db.maxEventSeq() })
+        return
+      }
+
+      // ------------------------------------------------- residents (M2)
+      case 'GET /api/residents/positions': {
+        const rt = deps.residentRuntime
+        if (!rt) {
+          json(res, 503, { error: 'resident system not ready' })
+          return
+        }
+        const p: number[] = []
+        for (const r of rt.residents) {
+          p.push(
+            Math.round(r.position.x * 10) / 10,
+            Math.round(r.position.z * 10) / 10,
+            Math.round(r.position.heading * 1000) / 1000,
+            r.activity.pose,
+            r.activity.outdoor ? 1 : 0,
+            r.onZebra ? 1 : 0,
+          )
+        }
+        json(res, 200, { t: world.data.clock.simTimeMs, speed: world.data.clock.speed, n: rt.residents.length, p })
+        return
+      }
+
+      case 'GET /api/residents': {
+        const rt = deps.residentRuntime
+        if (!rt) {
+          json(res, 503, { error: 'resident system not ready' })
+          return
+        }
+        const limit = Math.min(500, Number(url.searchParams.get('limit') ?? 100))
+        const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0))
+        const q = (url.searchParams.get('q') ?? '').toLowerCase()
+        const district = url.searchParams.get('district')
+        let list: Resident[] = rt.residents
+        if (district) list = list.filter((r) => r.home.districtId === district)
+        if (q) list = list.filter((r) => `${r.first} ${r.last}`.toLowerCase().includes(q) || r.id.includes(q) || r.occupation.toLowerCase().includes(q))
+        const page = list.slice(offset, offset + limit).map(residentSummary)
+        json(res, 200, { total: list.length, offset, residents: page })
+        return
+      }
+
+      case 'GET /api/residents/detail': {
+        // detail by id: /api/residents/detail?id=res-00042
+        const rt = deps.residentRuntime
+        const id = url.searchParams.get('id') ?? ''
+        const r = rt?.byId.get(id)
+        if (!r) {
+          json(res, 404, { error: `unknown resident ${id}` })
+          return
+        }
+        json(res, 200, { ...residentSummary(r), full: r })
+        return
+      }
+
+      case 'GET /api/population': {
+        const rt = deps.residentRuntime
+        if (!rt) {
+          json(res, 503, { error: 'resident system not ready' })
+          return
+        }
+        const activities: Record<string, number> = {}
+        const districts: Record<string, number> = {}
+        let employed = 0
+        let unemployed = 0
+        let students = 0
+        let retired = 0
+        let ageSum = 0
+        let balanceSum = 0
+        let rels = 0
+        for (const r of rt.residents) {
+          activities[r.activity.kind] = (activities[r.activity.kind] ?? 0) + 1
+          districts[r.home.districtId] = (districts[r.home.districtId] ?? 0) + 1
+          if (r.workplace && !r.student) employed++
+          else if (r.unemployed) unemployed++
+          if (r.student) students++
+          if (r.retired) retired++
+          ageSum += r.age
+          balanceSum += r.balance
+          rels += r.relationships.length
+        }
+        const n = rt.residents.length
+        const workforce = employed + unemployed
+        const audit = rt.grid.audit(rt.residents.map((r) => r.position))
+        json(res, 200, {
+          count: n,
+          activities,
+          districts,
+          employed,
+          unemployed,
+          students,
+          retired,
+          employmentRate: workforce > 0 ? Math.round((employed / workforce) * 1000) / 10 : null,
+          avgAge: n ? Math.round((ageSum / n) * 10) / 10 : null,
+          avgBalance: n ? Math.round(balanceSum / n) : null,
+          relationshipEnds: rels,
+          transactions: (world.data.transactions as Transaction[]).length,
+          audit,
+          simStats: rt.stats,
+        })
+        return
+      }
+
+      // -------------------------------------------------- economy (M2/M3)
+      case 'GET /api/economy': {
+        const limit = Math.min(300, Number(url.searchParams.get('limit') ?? 50))
+        const kind = url.searchParams.get('kind')
+        let txs = world.data.transactions as Transaction[]
+        if (kind) txs = txs.filter((t) => t.kind === kind)
+        const tail = txs.slice(-limit).reverse()
+        let spend = 0
+        let income = 0
+        for (const t of txs) {
+          if (t.amount > 0) spend += t.amount
+          else income -= t.amount
+        }
+        json(res, 200, { total: txs.length, spend, income, transactions: tail })
+        return
+      }
+
+      // -------------------------------------------- resident audit (admin)
+      case 'GET /api/admin/residents/audit': {
+        const rt = deps.residentRuntime
+        if (!rt) {
+          json(res, 503, { error: 'resident system not ready' })
+          return
+        }
+        const positions = rt.residents.map((r) => r.position)
+        const audit = rt.grid.audit(positions)
+        const offenders = rt.residents
+          .filter((r) => !rt.grid.isWalkable(r.position.x, r.position.z))
+          .slice(0, 12)
+          .map((r) => ({
+            id: r.id,
+            x: Math.round(r.position.x),
+            z: Math.round(r.position.z),
+            activity: r.activity.kind,
+            goal: r.goal?.kind ?? null,
+            pathLeft: r.path.length,
+          }))
+        json(res, 200, {
+          ok: true,
+          count: rt.residents.length,
+          audit,
+          offenders,
+          stats: rt.stats,
+          goalless: rt.residents.filter((r) => !r.goal).length,
+          enRoute: rt.residents.filter((r) => r.path.length > 0).length,
+          indoor: rt.residents.filter((r) => !r.activity.outdoor).length,
+        })
         return
       }
 
