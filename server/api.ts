@@ -13,6 +13,8 @@ import { clampSpeed, simDate, dayPhase, SPEED_PRESETS } from './sim/clock'
 import type { EventBus } from './sim/bus'
 import { bumpRev } from './sim/world'
 import type { ResidentRuntime } from './sim/residents/system'
+import type { EconomyRuntime } from './sim/economy/system'
+import type { Business } from './sim/economy/types'
 import { residentSummary } from './sim/residents/system'
 import type { Resident, Transaction } from './sim/residents/types'
 
@@ -25,6 +27,7 @@ export interface ApiDeps {
   startedWall: number
   onSnapshot: () => void
   residentRuntime?: ResidentRuntime
+  economyRuntime?: EconomyRuntime
 }
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {
@@ -110,6 +113,55 @@ export function createApi(deps: ApiDeps): http.Server {
       }
 
       // ------------------------------------------------- residents (M2)
+      case 'GET /api/businesses': {
+        const limit = Math.min(300, Number(url.searchParams.get('limit') ?? 100))
+        const category = url.searchParams.get('category')
+        const status = url.searchParams.get('status')
+        const all = (world.data.businesses as Business[]) ?? []
+        let list = all
+        if (category) list = list.filter((b) => b.category === category)
+        if (status) list = list.filter((b) => b.status === status)
+        const sectors: Record<string, { count: number; employees: number; revenue: number; avgPrice: number; closed: number }> = {}
+        for (const b of all) {
+          const s = (sectors[b.category] ??= { count: 0, employees: 0, revenue: 0, avgPrice: 0, closed: 0 })
+          s.count += 1
+          s.employees += b.employees.length
+          s.revenue += b.revenueMonth
+          s.avgPrice += b.price
+          if (b.status === 'closed') s.closed += 1
+        }
+        for (const s of Object.values(sectors)) s.avgPrice = Math.round((s.avgPrice / Math.max(1, s.count)) * 1000) / 1000
+        const tail = list.slice(-limit).reverse().map((b) => ({
+          id: b.id, name: b.name, category: b.category, districtId: b.districtId,
+          buildingId: b.buildingId,
+          status: b.status, kind: b.kind, cash: Math.round(b.cash), employees: b.employees.length,
+          price: b.price, inventory: b.inventory, revenueMonth: b.revenueMonth,
+        }))
+        const stats = deps.economyRuntime?.stats ?? null
+        json(res, 200, { total: all.length, filtered: list.length, sectors, businesses: tail, stats })
+        return
+      }
+
+      case 'GET /api/businesses/detail': {
+        const id = url.searchParams.get('id') ?? ''
+        const b = ((world.data.businesses as Business[]) ?? []).find((x) => x.id === id)
+        if (!b) {
+          json(res, 404, { error: 'business not found' })
+          return
+        }
+        const residents = (world.data.residents as { id: string; first: string; last: string; occupation: string; balance: number }[]) ?? []
+        const employees = b.employees
+          .map((eid) => residents.find((r) => r.id === eid))
+          .filter(Boolean)
+          .map((r) => ({ id: r!.id, name: `${r!.first} ${r!.last}`, occupation: r!.occupation, balance: Math.round(r!.balance) }))
+        const txs = (world.data.transactions as Transaction[])
+          .filter((t) => t.businessId === b.id)
+          .slice(-25)
+          .reverse()
+        json(res, 200, { business: { ...b, cash: Math.round(b.cash) }, employees, transactions: txs })
+        return
+      }
+
       case 'GET /api/residents/positions': {
         const rt = deps.residentRuntime
         if (!rt) {
@@ -220,6 +272,7 @@ export function createApi(deps: ApiDeps): http.Server {
         let spend = 0
         let income = 0
         for (const t of txs) {
+          if (!t.residentId) continue // business settlements are not resident cashflow
           if (t.amount > 0) spend += t.amount
           else income -= t.amount
         }

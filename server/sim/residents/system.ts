@@ -15,7 +15,7 @@ import type { World } from '../world'
 import type { Resident, Transaction, Activity } from './types'
 import { PedGrid } from './nav'
 import { generatePopulation } from './generate'
-import { decideResident, onArrive, trySocialize, dailyRollover, payTick, type ResidentCtx } from './decide'
+import { decideResident, onArrive, trySocialize, dailyRollover, type ResidentCtx } from './decide'
 import { simDate } from '../clock'
 
 export interface ResidentRuntime {
@@ -175,8 +175,6 @@ export function createResidentSystems(city: CityModel, world: World, bus: EventB
         for (const r of residents) {
           if (doRollover && r.dayKey !== iso && r.dayKey !== '') dailyRollover(r, ctx)
           if (r.dayKey === '') r.dayKey = iso
-
-          payTick(r, ctx)
 
           // social encounters at meeting points
           if (r.goal?.kind === 'go-meet') {

@@ -39,6 +39,9 @@ if (b.status !== 0) {
 }
 for (const f of [DB, `${DB}-wal`, `${DB}-shm`]) fs.rmSync(f, { force: true })
 
+// clear any stale process still holding the port (crashed prior run)
+spawnSync('bash', ['-c', `pid=$(ss -ltnp 2>/dev/null | grep ':${PORT} ' | grep -oP 'pid=\\K[0-9]+' | head -1); if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; sleep 1; fi`])
+
 let proc = spawn('node', ['server/.dist/index.mjs'], {
   env: { ...process.env, MERIDIAN_DB: DB, MERIDIAN_PORT: String(PORT) },
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -132,7 +135,7 @@ check(
   eco.total >= 20 &&
     eco.spend > 0 &&
     eco.transactions.some((t) => spendKinds.has(t.kind) && t.residentId && t.buildingId && t.amount > 0) &&
-    eco.transactions.every((t) => t.residentId && t.simTimeMs > 0),
+    eco.transactions.every((t) => (t.residentId || t.businessId) && t.simTimeMs > 0),
   `${eco.total} transactions, ${eco.spend} credits spent`,
 )
 // wait until the simulated clock passes 10:30 — the first payroll hour

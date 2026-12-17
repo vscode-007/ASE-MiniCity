@@ -11,6 +11,8 @@ import { createWorldData, type World } from './sim/world'
 import { simDate, dayPhase } from './sim/clock'
 import { timeMarksSystem } from './sim/systems/timeMarks'
 import { createResidentSystems } from './sim/residents/system'
+import { createEconomySystems } from './sim/economy/system'
+import { sellAt, venueOpen, landlordFor, firmAt } from './sim/economy/market'
 import { createApi } from './api'
 
 const PORT = Number(process.env.MERIDIAN_PORT ?? 4180)
@@ -66,13 +68,36 @@ const saveSnapshot = (): void => {
 
 // ---- systems + loop ----
 const residentSystems = createResidentSystems(city, world, bus)
-const systems = [timeMarksSystem, ...residentSystems.systems]
+const economy = createEconomySystems(city, world, bus)
+
+// attach the economy hooks to the resident context: purchases settle
+// against real businesses (price, inventory, revenue) — §4 two-sided ledger
+{
+  const ctx = residentSystems.runtime.ctx
+  const biz = economy.runtime.businesses
+  ctx.sell = (buildingId, _kind, baseCost) => {
+    const sale = sellAt(biz, buildingId, baseCost, economy.runtime.settle)
+    if (!sale) return null
+    economy.runtime.stats.sales += 1
+    return sale.price
+  }
+  ctx.venueOpen = (buildingId) => venueOpen(biz, buildingId)
+  ctx.landlordId = (districtId) => landlordFor(biz, districtId)?.id
+  ctx.businessIdAt = (buildingId) => firmAt(biz, buildingId)?.id
+}
+
+const systems = [timeMarksSystem, ...residentSystems.systems, ...economy.systems]
 const loop = new SimLoop(world, bus, systems, { snapshotEveryRealMs: 15_000, onSnapshot: saveSnapshot })
 
 // ---- HTTP API ----
 const api = createApi({
   world, db, loop, bus, systems, startedWall, onSnapshot: saveSnapshot,
   residentRuntime: residentSystems.runtime,
+  economyRuntime: economy.runtime,
+})
+api.on('error', (err: NodeJS.ErrnoException) => {
+  console.error(`[meridian] failed to bind port ${PORT}: ${err.message}`)
+  process.exit(1)
 })
 api.listen(PORT, '0.0.0.0', () => {
   console.log(`[meridian] API listening on http://0.0.0.0:${PORT}`)

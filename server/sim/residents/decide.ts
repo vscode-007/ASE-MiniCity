@@ -20,6 +20,14 @@ export interface ResidentCtx {
   addTransaction: (tx: Omit<Transaction, 'id' | 'simTimeMs'>) => void
   residentsById: Map<string, Resident>
   venueCache: { key: string; at: number; list: Building[] }
+  /** economy hook (§4): execute a purchase at a business — returns credits paid, null if venue closed */
+  sell?: (buildingId: string, kind: 'food' | 'retail' | 'leisure', baseCost: number, r: Resident) => number | null
+  /** economy hook: false when the building's business has closed */
+  venueOpen?: (buildingId: string) => boolean
+  /** economy hook: district landlord business id for rent */
+  landlordId?: (districtId: string) => string | undefined
+  /** economy hook: business operating at a building (for tx annotation) */
+  businessIdAt?: (buildingId: string) => string | undefined
 }
 
 const HOME_CATS = new Set(['Residential House', 'Apartment Block'])
@@ -46,7 +54,9 @@ function venueList(kind: VenueKind, ctx: ResidentCtx): Building[] {
   const v = VENUE_KINDS[kind]
   const key = `venue:${kind}`
   if (ctx.venueCache.key === key && ctx.now - ctx.venueCache.at < 3_600_000) return ctx.venueCache.list
-  const list = ctx.city.buildings.filter((b) => v.cats.includes(b.category))
+  const list = ctx.city.buildings.filter(
+    (b) => v.cats.includes(b.category) && ctx.venueOpen?.(b.id) !== false,
+  )
   ctx.venueCache.key = key
   ctx.venueCache.at = ctx.now
   ctx.venueCache.list = list
@@ -442,7 +452,10 @@ export function onArrive(r: Resident, ctx: ResidentCtx): void {
         outdoor: false,
         until: Math.max(now + 30 * 60_000, until),
       }
-      r.lastPayHour = Math.max(r.lastPayHour, Math.floor(hourOf(now)))
+      // initialise the pay clock on the FIRST arrival only — re-arrivals
+      // (the decide loop re-issues go-work) must not bump it, or payroll
+      // would never see lastPayHour < hour
+      if (r.lastPayHour < 0) r.lastPayHour = Math.floor(hourOf(now))
       void ws
       r.path = []
       return
@@ -451,17 +464,29 @@ export function onArrive(r: Resident, ctx: ResidentCtx): void {
       const v = VENUE_KINDS.dine
       const cost = Math.round(rng.float(v.cost[0], v.cost[1]))
       if (r.balance >= cost) {
-        r.balance -= cost
-        ctx.addTransaction({ residentId: r.id, buildingId: goal.buildingId ?? '', kind: 'food', amount: cost, note: `${r.first} dined out` })
-        pushMemory(r, 'purchase', `Bought a meal for ${cost} credits`)
-        if (cost > 26) {
+        // economy hook returns the dynamic price paid, or null when the
+        // venue's business has closed (no charge, no ledger entry)
+        const paid = ctx.sell ? ctx.sell(goal.buildingId ?? '', 'food', cost, r) : cost
+        if (paid !== null) {
+          r.balance -= paid
+          pushMemory(r, 'purchase', `Bought a meal for ${paid} credits`)
+          ctx.addTransaction({
+            residentId: r.id,
+            buildingId: goal.buildingId ?? '',
+            businessId: ctx.businessIdAt?.(goal.buildingId ?? ''),
+            kind: 'food',
+            amount: paid,
+            note: `${r.first} dined out`,
+          })
+          if (paid > 26) {
           ctx.emit({
             category: 'economic',
             type: 'purchase',
-            description: `${r.first} ${r.last} spent ${cost} credits at ${goal.buildingId}`,
+            description: `${r.first} ${r.last} spent ${paid} credits at ${goal.buildingId}`,
             severity: 0,
             entities: [{ kind: 'resident', id: r.id }, { kind: 'building', id: goal.buildingId ?? '' }],
-          })
+            })
+          }
         }
       }
       r.needs.hunger = Math.min(100, r.needs.hunger + rng.float(48, 62))
@@ -475,9 +500,12 @@ export function onArrive(r: Resident, ctx: ResidentCtx): void {
       const v = VENUE_KINDS.shop
       const cost = Math.round(rng.float(v.cost[0], v.cost[1]))
       if (r.balance >= cost) {
-        r.balance -= cost
-        ctx.addTransaction({ residentId: r.id, buildingId: goal.buildingId ?? '', kind: 'retail', amount: cost, note: `${r.first} shopping` })
-        pushMemory(r, 'purchase', `Shopping trip, −${cost} credits`)
+        const paid = ctx.sell ? ctx.sell(goal.buildingId ?? '', 'retail', cost, r) : cost
+        if (paid !== null) {
+          r.balance -= paid
+          ctx.addTransaction({ residentId: r.id, buildingId: goal.buildingId ?? '', businessId: ctx.businessIdAt?.(goal.buildingId ?? ''), kind: 'retail', amount: paid, note: `${r.first} shopping` })
+          pushMemory(r, 'purchase', `Shopping trip, −${paid} credits`)
+        }
       }
       r.needs.recreation = Math.min(100, r.needs.recreation + 16)
       r.needs.thirst = Math.min(100, r.needs.thirst + 12)
@@ -489,8 +517,11 @@ export function onArrive(r: Resident, ctx: ResidentCtx): void {
       const v = VENUE_KINDS.leisure
       const cost = Math.round(rng.float(v.cost[0], v.cost[1]))
       if (r.balance >= cost) {
-        r.balance -= cost
-        ctx.addTransaction({ residentId: r.id, buildingId: goal.buildingId ?? '', kind: 'leisure', amount: cost, note: `${r.first} outing` })
+        const paid = ctx.sell ? ctx.sell(goal.buildingId ?? '', 'leisure', cost, r) : cost
+        if (paid !== null) {
+          r.balance -= paid
+          ctx.addTransaction({ residentId: r.id, buildingId: goal.buildingId ?? '', businessId: ctx.businessIdAt?.(goal.buildingId ?? ''), kind: 'leisure', amount: paid, note: `${r.first} outing` })
+        }
       }
       r.needs.recreation = Math.min(100, r.needs.recreation + rng.float(50, 70))
       r.activity = { kind: 'leisure', since: now, buildingId: goal.buildingId, pose: rng.chance(0.5) ? 3 : 1, outdoor: false, until: now + rng.int(60, 130) * 60_000 }
@@ -567,7 +598,15 @@ export function trySocialize(r: Resident, ctx: ResidentCtx): boolean {
 export function dailyRollover(r: Resident, ctx: ResidentCtx): void {
   const rent = Math.round(r.obligationsMonthly / 30)
   r.balance -= rent
-  ctx.addTransaction({ residentId: r.id, buildingId: r.home.buildingId, kind: 'rent', amount: rent, note: 'Daily rent share' })
+  const landlordId = ctx.landlordId?.(r.home.districtId)
+  ctx.addTransaction({
+    residentId: r.id,
+    buildingId: r.home.buildingId,
+    businessId: landlordId,
+    kind: 'rent',
+    amount: rent,
+    note: landlordId ? 'Daily rent to landlord' : 'Daily rent share',
+  })
   if (r.balance < 0) {
     r.needs.financial = Math.max(0, r.needs.financial - 18)
     pushMemory(r, 'finance', `Balance overdrawn (−${Math.abs(r.balance)} credits)`)
@@ -587,26 +626,6 @@ export function dailyRollover(r: Resident, ctx: ResidentCtx): void {
   r.mealsToday = 0
   const d = simDate(ctx.now)
   r.dayKey = d.iso
-}
-
-/** Hourly payroll while on shift (§4.3). */
-export function payTick(r: Resident, ctx: ResidentCtx): void {
-  if (r.activity.kind !== 'at-work' || !r.workplace || r.student || r.retired) return
-  const hour = Math.floor(hourOf(ctx.now))
-  if (r.lastPayHour < 0) {
-    r.lastPayHour = hour
-    return
-  }
-  let guard = 0
-  while (r.lastPayHour < hour && guard++ < 24) {
-    r.lastPayHour += 1
-    const hourly = Math.max(6, Math.round(r.workplace.monthlyIncome / 170))
-    r.balance += hourly
-    r.incomeMonthly = r.workplace.monthlyIncome
-    ctx.addTransaction({ residentId: r.id, buildingId: r.workplace.buildingId, kind: 'salary', amount: -hourly, note: `${r.occupation} hourly pay` })
-    r.needs.employment = Math.min(100, r.needs.employment + 1)
-    r.needs.financial = Math.min(100, r.needs.financial + 0.6)
-  }
 }
 
 export { hourOf, todayAt, isParkId, pushMemory, HOME_CATS }

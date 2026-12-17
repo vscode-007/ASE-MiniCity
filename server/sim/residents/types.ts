@@ -132,10 +132,13 @@ export interface Resident {
 export interface Transaction {
   id: string
   simTimeMs: number
+  /** empty for pure business-to-economy settlements */
   residentId: string
   buildingId: string
-  kind: 'food' | 'retail' | 'leisure' | 'rent' | 'salary' | 'transit' | 'service'
-  amount: number // >0 = spend, <0 = income
+  /** counterparty business (§4 two-sided ledger) */
+  businessId?: string
+  kind: 'food' | 'retail' | 'leisure' | 'rent' | 'salary' | 'transit' | 'service' | 'settlement'
+  amount: number // >0 = spend (resident side), <0 = income (resident side)
   note: string
 }
 
