@@ -105,10 +105,10 @@ await sleep(3000)
 const posB = await api('/api/residents/positions')
 let moved = 0
 for (let i = 0; i < posA.n; i++) {
-  const ax = posA.p[i * 5]
-  const az = posA.p[i * 5 + 1]
-  const bx = posB.p[i * 5]
-  const bz = posB.p[i * 5 + 1]
+  const ax = posA.p[i * 6]
+  const az = posA.p[i * 6 + 1]
+  const bx = posB.p[i * 6]
+  const bz = posB.p[i * 6 + 1]
   if (Math.hypot(bx - ax, bz - az) > 2) moved++
 }
 check('residents navigate the city autonomously', moved > 40, `${moved} residents moved >2 m in 3 s`)
